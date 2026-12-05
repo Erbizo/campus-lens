@@ -27,8 +27,9 @@ función pública `tool_mobile_get_public_config`, y te dice si el campus no se 
 
 ## Instalación
 
-Necesitas [uv](https://docs.astral.sh/uv/) y, para usarlo con Claude,
-[Claude Code](https://claude.com/claude-code).
+Necesitas Python 3.12 o posterior y, para usarlo con Claude,
+[Claude Code](https://claude.com/claude-code) y [uv](https://docs.astral.sh/uv/) (Claude Code
+arranca el servidor MCP con uv).
 
 ```bash
 git clone https://github.com/Erbizo/campus-lens.git
@@ -36,6 +37,17 @@ cd campus-lens
 uv sync
 uv run setup_campus.py
 ```
+
+Sin uv, con tu propio Python (`py` en Windows, `python3` en macOS y Linux):
+
+```bash
+py -m pip install -e .        # instala las dependencias; -e sigue usando esta carpeta
+py setup_campus.py
+py -m campus.command_line courses
+```
+
+Después de esa instalación, todos los comandos `uv run …` de este README funcionan igual con
+`py …`.
 
 `setup_campus.py`:
 
@@ -176,6 +188,7 @@ Si no tienes cuenta en un segundo campus, puede servir un sitio de demostración
 
 ```bash
 uv run pytest
+# o, sin uv: py -m pip install pytest, y después py -m pytest
 ```
 
 No usan red, ni el llavero real, ni la configuración real: Moodle se simula con

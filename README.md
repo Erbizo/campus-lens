@@ -27,7 +27,8 @@ why.
 
 ## Installation
 
-You need [uv](https://docs.astral.sh/uv/) and, to use it with Claude, [Claude Code](https://claude.com/claude-code).
+You need Python 3.12 or newer and, to use it with Claude, [Claude Code](https://claude.com/claude-code)
+and [uv](https://docs.astral.sh/uv/) (Claude Code starts the MCP server with uv).
 
 ```bash
 git clone https://github.com/Erbizo/campus-lens.git
@@ -35,6 +36,16 @@ cd campus-lens
 uv sync
 uv run setup_campus.py
 ```
+
+Without uv, with your own Python (`py` on Windows, `python3` on macOS and Linux):
+
+```bash
+py -m pip install -e .        # installs the dependencies; -e keeps using this folder
+py setup_campus.py
+py -m campus.command_line courses
+```
+
+Every `uv run …` command in this README works the same as `py …` after that install.
 
 `setup_campus.py`:
 
@@ -172,6 +183,7 @@ If you do not have an account on a second campus, a public Moodle demo site (see
 
 ```bash
 uv run pytest
+# or, without uv: py -m pip install pytest, then py -m pytest
 ```
 
 They use no network, no real keyring and no real configuration: Moodle is simulated with

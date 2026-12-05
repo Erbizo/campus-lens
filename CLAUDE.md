@@ -91,4 +91,5 @@ uv run -m campus.command_line assignments
 uv run -m campus.command_line extract [--all]             # sync already does it
 ```
 
-Always use `uv run`.
+Use `uv run` here. Without uv, `py -m pip install -e .` makes every command work as `py …`
+(the editable install keeps reading `config.toml` and `campuses/` from this folder).
