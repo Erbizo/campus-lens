@@ -1,0 +1,18 @@
+# Campus data: never uploaded (one folder per campus)
+campuses/
+state.db*
+
+# Local configuration: which campuses you use
+config.toml
+
+# Secrets (the token lives in the keyring; this is a safety net)
+.env*
+*.token
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Personal Claude Code settings
+.claude/settings.local.json

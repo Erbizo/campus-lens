@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "campus": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run",
+        "--frozen",
+        "--directory",
+        "${CLAUDE_PROJECT_DIR:-.}",
+        "-m",
+        "mcp_server.campus_server"
+      ]
+    }
+  }
+}

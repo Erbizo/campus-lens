@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__Claude_Browser__*",
+      "mcp__claude-in-chrome__*",
+      "mcp__computer-use__*"
+    ]
+  }
+}
