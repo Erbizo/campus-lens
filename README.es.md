@@ -34,8 +34,8 @@ arranca el servidor MCP con uv).
 ```bash
 git clone https://github.com/Erbizo/campus-lens.git
 cd campus-lens
-uv sync
-uv run setup_campus.py
+uv sync                  # instala las dependencias (el sync de uv, no el del campus)
+uv run setup_campus.py   # elige tu campus e inicia sesión
 ```
 
 Sin uv, con tu propio Python (`py` en Windows, `python3` en macOS y Linux):

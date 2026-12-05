@@ -33,8 +33,8 @@ and [uv](https://docs.astral.sh/uv/) (Claude Code starts the MCP server with uv)
 ```bash
 git clone https://github.com/Erbizo/campus-lens.git
 cd campus-lens
-uv sync
-uv run setup_campus.py
+uv sync                  # install the dependencies (uv's sync, not the campus one)
+uv run setup_campus.py   # choose your campus and log in
 ```
 
 Without uv, with your own Python (`py` on Windows, `python3` on macOS and Linux):
