@@ -1,6 +1,6 @@
 [project]
 name = "campus-lens"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only study assistant for any Moodle campus, built on Claude Code"
 readme = "README.md"
 license = "MIT"
