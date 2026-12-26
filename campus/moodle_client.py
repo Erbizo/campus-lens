@@ -7,6 +7,10 @@ from typing import Any
 import httpx
 
 USER_AGENT = "campus-lens/0.1 personal use"
+# Seconds between the start of two requests: 5 per second at most, never two at once.
+# Moodle sets no limit, but the firewall of a campus may, and does not say which.
+PAUSE = 0.2
+TOO_MANY_REQUESTS = "too_many_requests"
 
 # Allow list: the client refuses to call any other function.
 # This is how the code enforces the rule "the assistant never submits assignments".
@@ -18,6 +22,7 @@ ALLOWED_FUNCTIONS = frozenset(
         "mod_assign_get_assignments",
         "mod_assign_get_submission_status",
         "core_calendar_get_action_events_by_timesort",
+        "gradereport_user_get_grade_items",
     }
 )
 
@@ -48,6 +53,14 @@ def read_response(response: httpx.Response) -> Any:
 
     Moodle usually answers HTTP 200 even when it fails, so the body must be checked.
     """
+    if response.status_code == 429:
+        seconds = response.headers.get("retry-after", "")
+        wait = f"{seconds} seconds" if seconds.isdigit() else "a few minutes"
+        raise MoodleError(
+            TOO_MANY_REQUESTS,
+            f"The campus asks to go slower. Wait {wait} and try again: what was already "
+            "downloaded is kept",
+        )
     try:
         data = response.json()
     except ValueError:
@@ -55,10 +68,16 @@ def read_response(response: httpx.Response) -> Any:
             "not_json",
             f"The campus did not return JSON (HTTP {response.status_code})",
         ) from None
-    if isinstance(data, dict) and data.get("errorcode"):
-        message = data.get("message") or data.get("error") or "Moodle error"
-        raise MoodleError(data["errorcode"], str(message))
+    raise_if_error(data)
     return data
+
+
+def raise_if_error(data: Any) -> None:
+    # An error inside Moodle itself (e.g. in a plugin) has "exception" but no "errorcode".
+    code = isinstance(data, dict) and (data.get("errorcode") or data.get("exception"))
+    if code:
+        message = data.get("message") or data.get("error") or "Moodle error"
+        raise MoodleError(code, str(message))
 
 
 def get_public_config(http: httpx.Client) -> dict[str, Any]:
@@ -93,14 +112,15 @@ def flatten(params: dict[str, str | int | list[int]]) -> dict[str, str | int]:
 class MoodleClient:
     """Calls REST API functions with a token obtained beforehand.
 
-    Waits `pause` seconds between requests so as not to load the campus.
+    Leaves `pause` seconds between the start of two requests so as not to load the
+    campus. A request that takes longer than that adds no wait.
     """
 
-    def __init__(self, http: httpx.Client, token: str, pause: float = 1.0) -> None:
+    def __init__(self, http: httpx.Client, token: str, pause: float = PAUSE) -> None:
         self._http = http
         self._token = token
         self._pause = pause
-        self._first = True
+        self._next = 0.0
 
     @property
     def files_url(self) -> str:
@@ -109,20 +129,32 @@ class MoodleClient:
         return str(self._http.base_url).rstrip("/") + "/webservice/pluginfile.php/"
 
     def _wait(self) -> None:
-        if not self._first:
-            time.sleep(self._pause)
-        self._first = False
+        wait = self._next - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._next = time.monotonic() + self._pause
 
     def call(self, function: str, **params: str | int | list[int]) -> Any:
         if function not in ALLOWED_FUNCTIONS:
             raise ValueError(f"Function not allowed: {function}")
-        self._wait()
         body = {
             **flatten(params),
             "wstoken": self._token,
             "wsfunction": function,
             "moodlewsrestformat": "json",
         }
+        try:
+            return self._post(body)
+        except MoodleError as error:
+            if error.code != "accessexception":
+                raise
+        # An expired token gives `accessexception` only the first time: Moodle then
+        # deletes it, and from the next request on it says `invalidtoken`. Asking
+        # again tells it apart from a function this campus does not allow.
+        return self._post(body)
+
+    def _post(self, body: dict[str, str | int]) -> Any:
+        self._wait()
         return read_response(self._http.post("/webservice/rest/server.php", data=body))
 
     def download(self, url: str, destination: Path) -> None:
@@ -133,19 +165,27 @@ class MoodleClient:
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(destination.name + ".part")
         with self._http.stream("POST", url, data={"token": self._token}) as response:
-            content_type = response.headers.get("content-type", "")
-            is_json_error = (
-                "json" in content_type and destination.suffix.lower() != ".json"
-            )
-            if response.status_code != 200 or is_json_error:
+            if response.status_code != 200:
                 response.read()
                 read_response(response)
                 raise MoodleError(
                     "download_failed",
                     f"Could not download (HTTP {response.status_code})",
                 )
-            with partial.open("wb") as file:
-                for chunk in response.iter_bytes():
-                    file.write(chunk)
-        # It only appears under its final name if it arrived complete.
-        partial.replace(destination)
+            if "json" in response.headers.get("content-type", ""):
+                # An error of Moodle, or a file that is JSON too (.json, .ipynb).
+                response.read()
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None  # a file with mistakes is still a file
+                raise_if_error(data)
+            try:
+                with partial.open("wb") as file:
+                    for chunk in response.iter_bytes():
+                        file.write(chunk)
+                # It only appears under its final name if it arrived complete.
+                partial.replace(destination)
+            except BaseException:  # no connection, no disk space, Ctrl+C...
+                partial.unlink(missing_ok=True)
+                raise

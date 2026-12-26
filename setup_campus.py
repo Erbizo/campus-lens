@@ -3,17 +3,21 @@
 Usage: uv run setup_campus.py
 
 1. Pick a known campus by number, or type the address of a new one (https only).
-2. Asks Moodle, without logging in, whether the mobile API is on and the login
-   works without SSO. Only then is the campus saved and made active.
-3. Uses the token in the keyring or asks for the credentials (with getpass: they
-   are not shown and the password is never stored).
+2. Asks Moodle, without logging in, whether the mobile API is on and how you log
+   in. Only then is the campus saved and made active.
+3. Uses the token in the keyring or gets a new one: with your credentials (getpass:
+   they are not shown and the password is never stored) or, if the campus has SSO,
+   with your own browser, without this program ever seeing the password.
 4. Checks that the campus offers every function the assistant needs, and shows the
    next steps.
 """
 
+import secrets
 import sys
+import webbrowser
 from getpass import getpass
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -54,18 +58,78 @@ def show_config(config: dict[str, Any]) -> None:
     print(f"identityproviders: {', '.join(providers) or 'none'}")
 
 
-def reason_token_login_unavailable(config: dict[str, Any]) -> str | None:
-    """None if login/token.php works; otherwise, the explanation."""
+def reason_campus_unavailable(config: dict[str, Any]) -> str | None:
+    """None if the campus gives tokens; otherwise, the explanation."""
     if not config.get("enablewebservices") or not config.get("enablemobilewebservice"):
         return "The campus has access through the mobile API turned off."
-    if config.get("typeoflogin") != 1:
-        # 2 = external browser, 3 = browser embedded in the app
-        return "The campus requires logging in through the browser: that is SSO."
     return None
 
 
-def get_site_info(http: httpx.Client, campus_url: str) -> dict[str, Any]:
-    """Site info, with the token from the keyring or asking for credentials."""
+def check_official_address(campus_url: str, config: dict[str, Any]) -> None:
+    """ValueError if Moodle says its address is another one: its files would come from
+    there, and the token is only sent to the address that was typed."""
+    official = config.get("wwwroot") or campus_url
+    if campus_config.normalize_url(official) != campus_url:
+        raise ValueError(f"The campus says its address is {official}: type that one instead")
+
+
+def choose_login(config: dict[str, Any]) -> int | None:
+    """How to get the token: None with the password; with the browser, the id of the
+    login button (0 = the campus decides)."""
+    if config.get("typeoflogin") != 1:
+        # 2 = external browser, 3 = browser embedded in the app. Moodle might accept a
+        # password too, but that would skip the two-step verification of the campus.
+        return 0
+    # In a campus of type 1, Moodle only allows the browser with OAuth2 buttons.
+    prefix = f"{config.get('wwwroot')}/auth/oauth2/"
+    buttons = [p for p in config.get("identityproviders", []) if p["url"].startswith(prefix)]
+    if not buttons:
+        return None
+    print("\nHow do you log in on the campus website?")
+    print("  1) Typing a username and a password on the campus page")
+    for number, button in enumerate(buttons, start=2):
+        print(f"  {number}) With the button «{button['name']}»")
+    answer = input("Number [1]: ").strip() or "1"
+    if not answer.isdigit() or not 1 <= int(answer) <= len(buttons) + 1:
+        raise ValueError("Type one of the numbers in the list.")
+    if answer == "1":
+        return None
+    query = parse_qs(urlsplit(buttons[int(answer) - 2]["url"]).query)
+    return int(query["id"][0])
+
+
+BROWSER_STEPS = """
+== Log in with your browser ==
+Your password is never typed here: only your browser sees it.
+This uses the same way in as the official Moodle app, but campus-lens is
+not an official tool. If you are not sure your school allows it, ask before going on.
+
+1. Open this address (it may have opened by itself):
+
+{link}
+
+2. Log in as you always do.
+3. You will see a page with a link such as "Click here if the app does not open
+   automatically". If the browser offers to open an app, cancel.
+4. Right click that link, copy its address and paste it here with a right click. It will
+   not show. It works like a password: do not send it to anyone."""
+
+
+def token_from_browser(campus_url: str, config: dict[str, Any], oauth_id: int) -> str:
+    launch_url = config["launchurl"]
+    if not launch_url.startswith(f"{campus_url}/"):
+        raise ValueError(f"The campus gives a login address that is not its own: {launch_url}")
+    passport = secrets.token_urlsafe(24)
+    link = authentication.launch_link(launch_url, passport, oauth_id)
+    print(BROWSER_STEPS.format(link=link))
+    webbrowser.open(link)
+    return authentication.token_from_link(getpass("Link: "), config["wwwroot"], passport)
+
+
+def get_site_info(
+    http: httpx.Client, campus_url: str, config: dict[str, Any]
+) -> dict[str, Any]:
+    """Site info, with the token from the keyring or getting a new one."""
     token = authentication.read_token(campus_url)
     if token:
         try:
@@ -78,8 +142,14 @@ def get_site_info(http: httpx.Client, campus_url: str) -> dict[str, Any]:
             print("The saved token is no longer valid. Deleting it and asking for a new one.")
             authentication.delete_token(campus_url)
 
-    print("Type your campus credentials (they will not show while typing).")
-    token = authentication.request_token(http, getpass("Username: "), getpass("Password: "))
+    oauth_id = choose_login(config)
+    if oauth_id is None:
+        print("Type your campus credentials (they will not show while typing).")
+        token = authentication.request_token(
+            http, getpass("Username: "), getpass("Password: ")
+        )
+    else:
+        token = token_from_browser(campus_url, config, oauth_id)
     authentication.save_token(campus_url, token)
     print("Token saved in the system keyring.")
     return MoodleClient(http, token).call("core_webservice_get_site_info")
@@ -87,13 +157,15 @@ def get_site_info(http: httpx.Client, campus_url: str) -> dict[str, Any]:
 
 NEXT_STEPS = """
 == Next steps ==
-1. Choose the courses to follow:
-     uv run -m campus.command_line courses
-     uv run -m campus.command_line courses --follow ID [ID ...]
-2. Open Claude Code in this folder (run `claude` here). The first time, accept
+1. Open Claude Code in this folder (run `claude` here). The first time, accept
    the `campus` MCP server when it asks; /mcp shows whether it is connected.
-3. Type /sync to download your courses. It takes a few minutes.
-4. Then ask: /due-soon, /whats-new, /assignments, or anything in your own words."""
+2. Type /courses to choose the courses to follow.
+3. Type /sync to download them. It takes a few minutes.
+4. Then ask: /due-soon, /whats-new, /assignments, or anything in your own words.
+
+Without Claude, the courses are chosen here in the terminal:
+     uv run -m campus.command_line courses
+     uv run -m campus.command_line courses --follow ID [ID ...]"""
 
 
 def show_result(info: dict[str, Any]) -> bool:
@@ -123,22 +195,31 @@ def main() -> int:
         with create_http(url) as http:
             config = get_public_config(http)
             show_config(config)
-            reason = reason_token_login_unavailable(config)
+            reason = reason_campus_unavailable(config)
             if reason:
-                print(f"\nlogin/token.php cannot be used. {reason}")
+                print(f"\nThis campus cannot be used. {reason}")
                 return 1
-            print("\nlogin/token.php can be used; no SSO needed.")
+            check_official_address(url, config)
+            print("\nThis campus can be used.")
             campus_config.save_config(url, known if url in known else [*known, url])
             folder = campus_config.CAMPUSES_FOLDER / campus_config.folder_name(url)
             print(f"Active campus: {url}")
             print(f"Its data is kept in: {campus_config.display_path(folder)}")
-            if not show_result(get_site_info(http, url)):
+            if not show_result(get_site_info(http, url, config)):
                 return 1
     except ValueError as error:
         print(error)
         return 1
     except MoodleError as error:
         print(f"\nMoodle returned an error: {error}")
+        if error.code == "invalidlogin":
+            print(
+                "If you log in on the website with a button (your university, Google, "
+                "Microsoft...), your account may have no Moodle password.\n"
+                "Do not keep trying: some campuses lock the account."
+            )
+        if error.code == "not_json":
+            print("Is that the address of the campus home page? Type it without /login or /my.")
         return 1
     except httpx.HTTPError as error:
         print(f"\nCould not connect to the campus: {error}")

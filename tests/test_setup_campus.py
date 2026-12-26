@@ -1,3 +1,5 @@
+import base64
+import hashlib
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +12,12 @@ from campus.moodle_client import ALLOWED_FUNCTIONS, MoodleError
 
 CAMPUS_URL = "https://moodle.example.com"
 OTHER_URL = "https://example.org/moodle"
+LAUNCH_URL = f"{CAMPUS_URL}/admin/tool/mobile/launch.php"
 CONFIG_OK = {"enablewebservices": 1, "enablemobilewebservice": 1, "typeoflogin": 1}
+CONFIG_BUTTONS = {**CONFIG_OK, "wwwroot": CAMPUS_URL, "launchurl": LAUNCH_URL}
+CONFIG_BROWSER = {**CONFIG_BUTTONS, "typeoflogin": 3}
+OAUTH_BUTTON = {"name": "My University", "url": f"{CAMPUS_URL}/auth/oauth2/login.php?id=7&x=1"}
+SAML_BUTTON = {"name": "SAML", "url": f"{CAMPUS_URL}/auth/saml2/login.php?id=8"}
 INFO = {
     "release": "4.5",
     "version": "2024100700",
@@ -23,21 +30,15 @@ INFO = {
 }
 
 
-def test_with_typeoflogin_1_the_token_can_be_used() -> None:
-    assert setup_campus.reason_token_login_unavailable(CONFIG_OK) is None
-
-
-@pytest.mark.parametrize("login_type", [2, 3])
-def test_other_login_types_need_sso(login_type: int) -> None:
-    reason = setup_campus.reason_token_login_unavailable(
-        {**CONFIG_OK, "typeoflogin": login_type}
-    )
-    assert reason is not None and "SSO" in reason
+@pytest.mark.parametrize("login_type", [1, 2, 3])
+def test_every_login_type_can_be_used(login_type: int) -> None:
+    config = {**CONFIG_OK, "typeoflogin": login_type}
+    assert setup_campus.reason_campus_unavailable(config) is None
 
 
 @pytest.mark.parametrize("field", ["enablewebservices", "enablemobilewebservice"])
 def test_services_turned_off(field: str) -> None:
-    reason = setup_campus.reason_token_login_unavailable({**CONFIG_OK, field: 0})
+    reason = setup_campus.reason_campus_unavailable({**CONFIG_OK, field: 0})
     assert reason is not None and "turned off" in reason
 
 
@@ -47,7 +48,7 @@ def test_when_everything_is_ready_it_says_so_and_shows_the_next_steps(
     assert setup_campus.show_result(INFO) is True
     output = capsys.readouterr().out
     assert "Connection established successfully (Moodle 4.5). Everything OK." in output
-    for step in ("courses --follow", "claude", "/mcp", "/sync", "/due-soon"):
+    for step in ("claude", "/mcp", "/courses", "/sync", "/due-soon", "courses --follow"):
         assert step in output
     # Neither the list of functions nor the personal data of the response.
     assert "core_" not in output and "mod_" not in output
@@ -104,7 +105,7 @@ def test_an_expired_token_is_renewed(monkeypatch: pytest.MonkeyPatch) -> None:
     keyring = {CAMPUS_URL: "OLD"}
     fake_keyring(monkeypatch, keyring)
     http = httpx.Client(base_url=CAMPUS_URL, transport=httpx.MockTransport(moodle()))
-    assert setup_campus.get_site_info(http, CAMPUS_URL) == INFO
+    assert setup_campus.get_site_info(http, CAMPUS_URL, CONFIG_OK) == INFO
     assert keyring == {CAMPUS_URL: "NEW"}
 
 
@@ -114,7 +115,7 @@ def test_another_error_does_not_delete_the_token(monkeypatch: pytest.MonkeyPatch
     transport = httpx.MockTransport(moodle(old_token_error="sitemaintenance"))
     http = httpx.Client(base_url=CAMPUS_URL, transport=transport)
     with pytest.raises(MoodleError):
-        setup_campus.get_site_info(http, CAMPUS_URL)
+        setup_campus.get_site_info(http, CAMPUS_URL, CONFIG_OK)
     assert keyring == {CAMPUS_URL: "OLD"}
 
 
@@ -187,7 +188,7 @@ def test_a_wrong_answer_saves_nothing_and_contacts_nobody(
 @pytest.mark.parametrize(
     ("respond", "message"),
     [
-        (moodle(config={**CONFIG_OK, "typeoflogin": 2}), "SSO"),
+        (moodle(config={**CONFIG_OK, "wwwroot": OTHER_URL}), OTHER_URL),
         (moodle(config={**CONFIG_OK, "enablemobilewebservice": 0}), "turned off"),
         (moodle(redirect="https://www.example.com/"), "https://www.example.com/"),
     ],
@@ -205,6 +206,17 @@ def test_a_campus_that_cannot_be_used_is_not_saved(
     assert keyring == {}
 
 
+def test_an_address_that_is_not_the_home_page_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def web_page(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>")
+
+    assert run(monkeypatch, f"{CAMPUS_URL}/my", {}, web_page)[0] == 1
+    assert "home page" in capsys.readouterr().out
+    assert campus_config.read_config() == (None, [])
+
+
 def test_a_broken_config_file_is_reported(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -212,3 +224,82 @@ def test_a_broken_config_file_is_reported(
     code, requested = run(monkeypatch, CAMPUS_URL, {})
     assert code == 1 and requested == []
     assert "config.toml" in capsys.readouterr().out
+
+
+# --- Logging in with the browser ---
+
+
+def browser_login(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], answers: list[str], pasted: str
+) -> tuple[int, dict[str, str], list[str]]:
+    """Runs main() pasting `pasted`. Returns exit code, keyring and what was opened."""
+    keyring: dict[str, str] = {}
+    opened: list[str] = []
+    monkeypatch.setattr(setup_campus.secrets, "token_urlsafe", lambda _: "PASS")
+    monkeypatch.setattr(setup_campus.webbrowser, "open", opened.append)
+    fake_keyring(monkeypatch, keyring)
+    monkeypatch.setattr(setup_campus, "getpass", lambda _: pasted)
+    monkeypatch.setattr("builtins.input", lambda _: answers.pop(0))
+    transport = httpx.MockTransport(moodle(config=config))
+    monkeypatch.setattr(
+        setup_campus, "create_http", lambda url: httpx.Client(base_url=url, transport=transport)
+    )
+    return setup_campus.main(), keyring, opened
+
+
+def link(passport: str = "PASS") -> str:
+    signature = hashlib.md5((CAMPUS_URL + passport).encode()).hexdigest()
+    return "moodlemobile://token=" + base64.b64encode(f"{signature}:::NEW".encode()).decode()
+
+
+def test_a_campus_that_asks_for_the_browser_never_asks_for_the_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        setup_campus.authentication, "request_token", lambda *_: pytest.fail("password")
+    )
+    code, keyring, opened = browser_login(monkeypatch, CONFIG_BROWSER, [CAMPUS_URL], link())
+    assert code == 0 and keyring == {CAMPUS_URL: "NEW"}
+    assert len(opened) == 1 and opened[0].startswith(f"{LAUNCH_URL}?")
+    output = capsys.readouterr().out
+    assert opened[0] in output and "not an official tool" in output
+    assert "Everything OK" in output and link() not in output
+
+
+def test_a_link_from_another_attempt_saves_no_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, keyring, _ = browser_login(monkeypatch, CONFIG_BROWSER, [CAMPUS_URL], link("OLD"))
+    assert code == 1 and keyring == {}
+    assert link("OLD") not in capsys.readouterr().out
+
+
+def test_the_address_to_open_must_be_of_the_campus(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {**CONFIG_BROWSER, "launchurl": "https://other.example/launch.php"}
+    code, keyring, opened = browser_login(monkeypatch, config, [CAMPUS_URL], link())
+    assert code == 1 and keyring == {} and opened == []
+
+
+@pytest.mark.parametrize(("answer", "oauth"), [("1", False), ("2", True)])
+def test_with_a_button_it_asks_how_you_log_in(
+    monkeypatch: pytest.MonkeyPatch, answer: str, oauth: bool
+) -> None:
+    config = {**CONFIG_BUTTONS, "identityproviders": [OAUTH_BUTTON]}
+    code, keyring, opened = browser_login(monkeypatch, config, [CAMPUS_URL, answer], link())
+    assert code == 0 and keyring == {CAMPUS_URL: "NEW"}
+    assert ["oauthsso=7" in url for url in opened] == ([True] if oauth else [])
+
+
+def test_a_rejected_password_explains_the_possible_reason(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With a SAML button there is no browser way: Moodle refuses it."""
+    config = {**CONFIG_BUTTONS, "identityproviders": [SAML_BUTTON]}
+
+    def reject(*_: object) -> str:
+        raise MoodleError("invalidlogin", "Invalid login, please try again")
+
+    monkeypatch.setattr(setup_campus.authentication, "request_token", reject)
+    code, keyring, opened = browser_login(monkeypatch, config, [CAMPUS_URL], "x")
+    assert code == 1 and keyring == {} and opened == []
+    assert "button" in capsys.readouterr().out

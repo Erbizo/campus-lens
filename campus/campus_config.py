@@ -54,7 +54,8 @@ def normalize_url(text: str) -> str:
     parts = urlsplit(text.strip())
     if parts.scheme.lower() != "https":
         raise ValueError("The address must start with https://")
-    path = parts.path.rstrip("/")
+    # A page copied from the browser, such as /login/index.php, is not part of the address.
+    path = re.sub(r"(/(login|my))?/[^/]+\.php$", "", parts.path).rstrip("/")
     url = f"https://{parts.netloc.lower()}{path}"
     if (
         parts.query

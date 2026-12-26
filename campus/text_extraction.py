@@ -6,12 +6,14 @@ same for a single file and for one inside a ZIP. Nothing from a ZIP is ever writ
 to disk: it is read in memory and with limits.
 """
 
+import errno
 import re
 import sqlite3
 import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
+from html import escape
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -128,10 +130,21 @@ def extract_odt(data: bytes) -> str:
     return "\n\n".join(paragraphs)
 
 
+def _only_xml(data: bytes) -> BytesIO:
+    """The same document with its pictures, audio and video emptied. The text is only in
+    the XML, and python-pptx refuses the whole file if a single audio is damaged."""
+    memory = BytesIO()
+    with zipfile.ZipFile(BytesIO(data)) as source, zipfile.ZipFile(memory, "w") as target:
+        for name in source.namelist():
+            has_text = name.lower().endswith((".xml", ".rels"))
+            target.writestr(name, source.read(name) if has_text else b"")
+    return memory
+
+
 def extract_pptx(data: bytes) -> str:
     _check_document_size(data)
     parts = []
-    for n, slide in enumerate(Presentation(BytesIO(data)).slides, start=1):
+    for n, slide in enumerate(Presentation(_only_xml(data)).slides, start=1):
         blocks = [f"## Slide {n}", *_shape_texts(slide.shapes)]
         if slide.has_notes_slide:
             notes = slide.notes_slide.notes_text_frame
@@ -251,6 +264,11 @@ def update(
                 )
             elif material.text:
                 loose.append((replace(material, filename="text"), material.text))
+            elif material.module_type == "url" and material.url:
+                # Without this, a course that keeps its notes in Drive looks empty.
+                url = escape(material.url)
+                link = f'<p>Link (its content is not downloaded): <a href="{url}">{url}</a></p>'
+                loose.append((replace(material, filename="text"), link))
         for assignment in local_database.read_assignments(connection, course["id"]):
             if assignment.description:
                 description = Material(
@@ -264,7 +282,7 @@ def update(
                 )
                 loose.append((description, assignment.description))
         for material, html in loose:
-            path = free_path(material, name, generated).as_posix()
+            path = free_path(material, name, generated, text).as_posix()
             generated[material.id] = path
             destination = text / f"{path}.md"
             current.add(destination)
@@ -303,8 +321,7 @@ def _make_file(
         return
     if extractor is None:
         reason = f"the {extension} format cannot be turned into text"
-        _write(destination, header + _open_the_original(reason, original))
-        summary.done += 1
+        _write(destination, header + _open_the_original(reason, original), summary)
         return
     try:
         content = extractor(original.read_bytes())
@@ -316,8 +333,7 @@ def _make_file(
     if LOW_TEXT_WARNING in content:
         summary.low_text.append(original.name)
         header += _open_the_original("this .md has almost no text", original)
-    _write(destination, header + content + "\n")
-    summary.done += 1
+    _write(destination, header + content + "\n", summary)
 
 
 def _open_the_original(reason: str, original: Path) -> str:
@@ -342,20 +358,30 @@ def _make_loose(
         and destination.read_bytes() == _to_bytes(content)
     ):
         return
-    _write(destination, content)
-    summary.done += 1
+    _write(destination, content, summary)
 
 
 def _to_bytes(content: str) -> bytes:
     return content.encode("utf-8", errors="replace")
 
 
-def _write(destination: Path, content: str) -> None:
-    """With `.part`: a half-written .md would look up to date and never be redone."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
+def _write(destination: Path, content: str, summary: Summary) -> None:
+    """With `.part`: a half-written .md would look up to date and never be redone.
+
+    A file that cannot be saved does not stop the rest, unless the disk is full.
+    """
     partial_file = destination.with_name(destination.name + ".part")
-    partial_file.write_bytes(_to_bytes(content))
-    partial_file.replace(destination)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial_file.write_bytes(_to_bytes(content))
+        partial_file.replace(destination)
+    except OSError as error:
+        partial_file.unlink(missing_ok=True)
+        if error.errno == errno.ENOSPC:
+            raise
+        summary.errors.append(f"{destination.name}: {error}")
+        return
+    summary.done += 1
 
 
 def _delete_leftovers(text: Path, current: set[Path]) -> int:

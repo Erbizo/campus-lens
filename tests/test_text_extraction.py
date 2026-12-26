@@ -1,3 +1,4 @@
+import errno
 import os
 import sqlite3
 import zipfile
@@ -147,6 +148,22 @@ def test_pptx_with_table_group_and_notes() -> None:
         assert expected in result
 
 
+def test_pptx_with_a_damaged_audio_keeps_its_text() -> None:
+    """python-pptx reads the whole file: one bad audio and no slide could be read."""
+    with zipfile.ZipFile(BytesIO(make_pptx())) as source:
+        files = {name: source.read(name) for name in source.namelist()}
+    files["ppt/media/media1.m4a"] = b"SOUND" * 50
+    memory = BytesIO()
+    with zipfile.ZipFile(memory, "w", zipfile.ZIP_STORED) as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+    data = memory.getvalue().replace(b"SOUND", b"NOISE", 1)  # its checksum no longer matches
+    with pytest.raises(zipfile.BadZipFile):
+        Presentation(BytesIO(data))
+    result = text_extraction.extract_pptx(data)
+    assert "Cell structure" in result and "This is in the exam" in result
+
+
 def test_document_that_inflates_too_much(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(text_extraction, "MAX_DOCUMENT_SIZE", 10)
     for extractor, data in (
@@ -291,6 +308,18 @@ def test_generates_once_and_redoes_only_what_changed(
     assert md.read_text(encoding="utf-8").endswith("\ntwo\n")
 
 
+def test_a_link_can_be_found_and_says_it_was_not_downloaded(
+    connection: sqlite3.Connection, tmp_path: Path
+) -> None:
+    url = "https://drive.google.com/open?id=1&usp=sharing"
+    link = Material("8:/x", 1, 8, "Unit 1", "Slides", "url", filename="x", url=url)
+    save(connection, tmp_path / "files", {}, [], [link])
+    text_extraction.update(connection, tmp_path / "files", tmp_path / "text")
+    md = (tmp_path / "text/Biology/Materials/Slides/text.md").read_text(encoding="utf-8")
+    assert "# Slides" in md and url in md
+    assert "not downloaded" in md
+
+
 def test_deletes_leftovers_but_not_the_users_own_notes(
     connection: sqlite3.Connection, tmp_path: Path
 ) -> None:
@@ -319,6 +348,31 @@ def test_a_corrupt_file_does_not_stop_the_rest(
     empty = text / "Biology/Materials/Notes/c.txt.md"
     assert "OPEN THE ORIGINAL" in empty.read_text(encoding="utf-8")
     assert list(text.rglob("*.part")) == []
+
+
+def test_a_text_that_cannot_be_saved_does_not_stop_the_rest_but_a_full_disk_does(
+    connection: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files, text = tmp_path / "files", tmp_path / "text"
+    save(connection, files, {"a.txt": b"one", "b.txt": b"two"}, [])
+    original = Path.write_bytes
+    error = OSError(errno.ENOENT, "path too long")
+
+    def fail(path: Path, data: bytes) -> int:
+        if path.name.startswith("a.txt"):
+            original(path, data[:3])
+            raise error
+        return original(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail)
+    summary = text_extraction.update(connection, files, text)
+    assert summary.done == 1
+    assert len(summary.errors) == 1 and "path too long" in summary.errors[0]
+    assert list(text.rglob("*.part")) == []
+
+    error = OSError(errno.ENOSPC, "No space left on device")
+    with pytest.raises(OSError, match="No space left"):
+        text_extraction.update(connection, files, text)
 
 
 def test_what_claude_reviewed_is_kept_until_the_original_changes(

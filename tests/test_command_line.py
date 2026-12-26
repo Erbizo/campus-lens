@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import closing
 
 import httpx
@@ -5,7 +6,7 @@ import pytest
 
 from campus import campus_config, command_line, local_database
 from campus.campus_config import Campus
-from campus.models import Assignment, Change, Event, Material
+from campus.models import Assignment, Change, Event, Grade, Material
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +52,26 @@ def test_list_and_follow_courses(
     assert "99" in capsys.readouterr().out
 
 
+def test_functions_lists_only_the_names(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    info = {
+        "username": "PRIVATE USER",
+        "fullname": "PRIVATE NAME",
+        "functions": [{"name": "mod_b", "version": "1"}, {"name": "core_a"}],
+    }
+
+    def create(url: str) -> httpx.Client:
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=info))
+        return httpx.Client(base_url=url, transport=transport)
+
+    monkeypatch.setattr(command_line, "create_http", create)
+    assert command_line.main(["functions"]) == 0
+    output = capsys.readouterr().out
+    assert output.index("core_a") < output.index("mod_b")
+    assert "PRIVATE" not in output
+
+
 def test_without_a_campus_every_command_points_to_setup(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -83,6 +104,18 @@ def test_sync_without_chosen_courses(
     fake_campus(monkeypatch)
     assert command_line.main(["sync"]) == 1
     assert "--follow" in capsys.readouterr().out
+
+
+def test_a_full_disk_is_explained(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def full(*_: object) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    fake_campus(monkeypatch)
+    monkeypatch.setattr(command_line, "command_courses", full)
+    assert command_line.main(["courses"]) == 1
+    assert "disk is full" in capsys.readouterr().out
 
 
 def test_missing_or_expired_token_points_to_setup(
@@ -176,3 +209,38 @@ def test_changes_and_assignments_work_without_a_token(
     assert "[assignment · new] Dated (detail)" in capsys.readouterr().out
     assert command_line.main(["changes"]) == 0
     assert "There are no pending changes" in capsys.readouterr().out
+
+
+def test_grades_and_attendance_work_without_a_token(
+    campus: Campus, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        command_line.authentication, "read_token", lambda _: pytest.fail("asks for the token")
+    )
+    grade = Grade(50, 1, 20, "Essay", "assign", "8.50", 10, "<p>Good <b>work</b></p>", 0)
+    with closing(local_database.connect(campus.database)) as connection:
+        local_database.save_courses(connection, {1: "Biology"})
+        local_database.follow(connection, [1])
+        local_database.save_course_snapshot(connection, 1, [], [], [], [], 0, [grade])
+
+    assert command_line.main(["grades"]) == 0
+    output = capsys.readouterr().out
+    assert "8.50 / 10" in output and "Essay" in output and "Good **work**" in output
+
+    assert command_line.main(["attendance"]) == 0
+    assert "no data, use --course 1" in capsys.readouterr().out
+    saving = ["attendance", "--course", "1", "--hours", "160", "--required", "80"]
+    assert command_line.main(saving) == 1
+    assert command_line.main([*saving, "--missed", "200"]) == 1
+    assert command_line.main([*saving, "--missed", "6"]) == 0
+    assert "you can miss 26 h more" in capsys.readouterr().out
+    assert command_line.main([*saving[:2], "9", *saving[3:], "--missed", "6"]) == 1
+    assert "not enrolled in course 9" in capsys.readouterr().out
+
+
+def test_report_needs_followed_courses(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_campus(monkeypatch)
+    assert command_line.main(["report"]) == 1
+    assert "--follow" in capsys.readouterr().out

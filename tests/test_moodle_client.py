@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
@@ -101,6 +102,13 @@ def test_moodle_error_with_http_200() -> None:
     assert error.value.code == "invalidtoken"
 
 
+def test_an_internal_moodle_error_has_no_errorcode() -> None:
+    body = {"exception": "TypeError", "message": "a plugin failed"}
+    with pytest.raises(MoodleError) as error:
+        read_response(httpx.Response(200, json=body))
+    assert error.value.code == "TypeError" and "a plugin failed" in str(error.value)
+
+
 def test_response_that_is_not_json() -> None:
     with pytest.raises(MoodleError) as error:
         read_response(httpx.Response(403, text="<html>blocked</html>"))
@@ -134,15 +142,48 @@ def test_lists_are_flattened() -> None:
     }
 
 
-def test_pause_between_requests_but_not_before_the_first(
+def test_requests_are_spaced_but_a_slow_one_adds_no_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock = 100.0
     waits: list[float] = []
-    monkeypatch.setattr(moodle_client.time, "sleep", waits.append)
-    client = MoodleClient(fake_http(httpx.Response(200, json={}), []), "t")
+    durations = [0.05, 0.5, 0.0]
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        waits.append(round(seconds, 6))
+        clock += seconds
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal clock
+        clock += durations.pop(0)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(moodle_client.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(moodle_client.time, "sleep", sleep)
+    http = httpx.Client(base_url=CAMPUS_URL, transport=httpx.MockTransport(respond))
+    client = MoodleClient(http, "t", pause=0.2)
     for _ in range(3):
         client.call("core_webservice_get_site_info")
-    assert waits == [1.0, 1.0]
+    assert waits == [0.15]  # nothing before the first, nothing after the slow one
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [({"retry-after": "120"}, "120 seconds"), ({}, "a few minutes")],
+)
+def test_a_campus_that_asks_to_go_slower_is_understood(
+    headers: dict[str, str], expected: str, tmp_path: Path
+) -> None:
+    response = httpx.Response(429, text="<html>", headers=headers)
+    client = MoodleClient(fake_http(response, []), "t", pause=0)
+    for use in (
+        lambda: client.call("core_webservice_get_site_info"),
+        lambda: client.download(f"{FILES_URL}1/a.pdf", tmp_path / "a.pdf"),
+    ):
+        with pytest.raises(MoodleError, match=expected) as error:
+            use()
+        assert error.value.code == moodle_client.TOO_MANY_REQUESTS
 
 
 def test_download_keeps_the_token_out_of_the_url(tmp_path: Path) -> None:
@@ -191,3 +232,76 @@ def test_a_failed_download_leaves_no_file(
         MoodleClient(http, "t").download(f"{FILES_URL}1/a.pdf", tmp_path / "a.pdf")
     assert error.value.code == code
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("lab.ipynb", b'{"cells": [], "nbformat": 4}'),
+        ("list.json", b"[1, 2]"),
+        ("broken.json", b"{not json"),
+    ],
+)
+def test_files_that_are_json_are_downloaded(name: str, content: bytes, tmp_path: Path) -> None:
+    """Moodle serves notebooks as application/json, the same type as its errors."""
+    response = httpx.Response(
+        200, content=content, headers={"content-type": "application/json"}
+    )
+    client = MoodleClient(fake_http(response, []), "t")
+    client.download(f"{FILES_URL}1/{name}", tmp_path / name)
+    assert (tmp_path / name).read_bytes() == content
+
+
+def test_an_error_is_not_saved_as_if_it_were_the_json_file(tmp_path: Path) -> None:
+    response = httpx.Response(200, json={"error": "x", "errorcode": "invalidtoken"})
+    with pytest.raises(MoodleError) as error:
+        MoodleClient(fake_http(response, []), "t").download(
+            f"{FILES_URL}1/a.json", tmp_path / "a.json"
+        )
+    assert error.value.code == "invalidtoken"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_download_cut_halfway_leaves_nothing_behind(tmp_path: Path) -> None:
+    def half() -> Iterator[bytes]:
+        yield b"%PDF"
+        raise httpx.ReadError("cut")
+
+    response = httpx.Response(200, content=half())
+    with pytest.raises(httpx.ReadError):
+        MoodleClient(fake_http(response, []), "t").download(
+            f"{FILES_URL}1/a.pdf", tmp_path / "a.pdf"
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def answers(*bodies: dict[str, str]) -> tuple[httpx.Client, list[httpx.Request]]:
+    """Gives one answer per request, in order."""
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=bodies[len(requests) - 1])
+
+    http = httpx.Client(base_url=CAMPUS_URL, transport=httpx.MockTransport(respond))
+    return http, requests
+
+
+def test_an_expired_token_is_recognised_the_first_time() -> None:
+    """Moodle answers `accessexception` and deletes the token; only the next request
+    says `invalidtoken`, which is what the rest of the code understands."""
+    http, requests = answers(
+        {"errorcode": "accessexception", "message": "Access control exception"},
+        {"errorcode": "invalidtoken", "message": "Invalid token"},
+    )
+    with pytest.raises(MoodleError) as error:
+        MoodleClient(http, "t", pause=0).call("core_webservice_get_site_info")
+    assert error.value.code == "invalidtoken" and len(requests) == 2
+
+
+def test_a_function_the_campus_does_not_allow_is_not_an_expired_token() -> None:
+    denied = {"errorcode": "accessexception", "message": "Access control exception"}
+    http, requests = answers(denied, denied)
+    with pytest.raises(MoodleError) as error:
+        MoodleClient(http, "t", pause=0).call("core_webservice_get_site_info")
+    assert error.value.code == "accessexception" and len(requests) == 2

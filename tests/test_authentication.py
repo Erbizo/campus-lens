@@ -1,3 +1,6 @@
+import base64
+import hashlib
+
 import httpx
 import pytest
 
@@ -58,3 +61,57 @@ def test_each_campus_has_its_own_token_in_the_keyring(
     assert authentication.read_token(other) is None
     authentication.delete_token(CAMPUS_URL)
     assert authentication.read_token(CAMPUS_URL) is None
+
+
+WWWROOT = "https://moodle.example.com"
+
+
+def link(
+    wwwroot: str = WWWROOT, passport: str = "PASS", scheme: str = "moodlemobile", end: str = ""
+) -> str:
+    """The link Moodle shows after logging in with the browser."""
+    signature = hashlib.md5((wwwroot + passport).encode()).hexdigest()
+    data = f"{signature}:::TOKEN{end}".encode()
+    return f"{scheme}://token={base64.b64encode(data).decode()}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        link(),
+        link(scheme="campuslens"),  # the campus may force its own scheme
+        link(end=":::PRIVATE"),  # the private token is dropped
+        f"  {link()}/#  ",  # some systems and campuses add these
+    ],
+)
+def test_the_token_is_read_from_the_browser_link(text: str) -> None:
+    assert authentication.token_from_link(text, WWWROOT, "PASS") == "TOKEN"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        link(wwwroot="https://other.example"),
+        link(passport="ANOTHER ATTEMPT"),
+        "moodlemobile://token=not base64",
+        "https://moodle.example.com/my/",
+        "",
+    ],
+)
+def test_a_link_that_is_not_from_this_login_is_refused(text: str) -> None:
+    with pytest.raises(ValueError) as error:
+        authentication.token_from_link(text, WWWROOT, "PASS")
+    assert not text or text not in str(error.value)  # it may be a secret
+
+
+def test_the_browser_address_asks_for_the_mobile_service() -> None:
+    launch = f"{WWWROOT}/admin/tool/mobile/launch.php"
+    url = httpx.URL(authentication.launch_link(launch, "PASS"))
+    assert str(url).startswith(f"{launch}?")
+    assert dict(url.params) == {
+        "service": "moodle_mobile_app",
+        "passport": "PASS",
+        "urlscheme": "campuslens",
+        "confirmed": "1",
+    }
+    assert "oauthsso=7" in authentication.launch_link(launch, "PASS", 7)

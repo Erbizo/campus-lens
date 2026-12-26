@@ -1,6 +1,7 @@
 """Data we keep from the campus, and how two versions of it are compared.
 
-Only the fields we want to keep exist: no authors, no grades, no classmates.
+Only the fields we want to keep exist: no authors and no classmates. Grades are only
+your own, without class averages, rank or who marked them.
 Dates are seconds since 1970, as in Moodle; 0 means "no date".
 """
 
@@ -131,8 +132,43 @@ class Event:
 
 
 @dataclass(frozen=True)
+class Grade:
+    """Your grade in one gradebook item, with the teacher's feedback (HTML)."""
+
+    kind: ClassVar[str] = "grade"
+
+    id: int
+    course_id: int
+    cmid: int
+    title: str
+    module_type: str
+    grade: str  # as Moodle formats it, e.g. "8.50" or "Pass"
+    maximum: float
+    feedback: str
+    graded: int
+
+    @property
+    def group(self) -> int:
+        return self.id
+
+    @property
+    def detail(self) -> str:
+        if not self.maximum:
+            return self.grade
+        return f"{self.grade} / {self.maximum:g}"
+
+    def changes(self, previous: "Grade") -> str:
+        found = []
+        if self.grade != previous.grade:
+            found.append(f"{previous.grade} → {self.grade}")
+        if self.feedback != previous.feedback:
+            found.append("feedback")
+        return "; ".join(found)
+
+
+@dataclass(frozen=True)
 class Change:
-    kind: str  # material, assignment or date
+    kind: str  # material, assignment, date or grade
     change: str  # new, modified or removed
     course_id: int
     title: str

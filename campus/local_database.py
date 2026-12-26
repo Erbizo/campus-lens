@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, fields
 from pathlib import Path
 
-from campus.models import Assignment, Change, Event, Material
+from campus.models import Assignment, Change, Event, Grade, Material
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS courses (
@@ -49,6 +49,24 @@ CREATE TABLE IF NOT EXISTS events (
     title TEXT NOT NULL,
     module_type TEXT NOT NULL,
     date INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grades (
+    id INTEGER PRIMARY KEY,
+    course_id INTEGER NOT NULL,
+    cmid INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    module_type TEXT NOT NULL,
+    grade TEXT NOT NULL,
+    maximum REAL NOT NULL,
+    feedback TEXT NOT NULL,
+    graded INTEGER NOT NULL
+);
+-- Typed in by the user: the campus does not give them.
+CREATE TABLE IF NOT EXISTS attendance (
+    course_id INTEGER PRIMARY KEY,
+    total_hours REAL NOT NULL,
+    required_percent REAL NOT NULL,
+    missed_hours REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS changes (
     id INTEGER PRIMARY KEY,
@@ -107,7 +125,7 @@ def read_courses(
 # --- Course content ---
 
 
-def _read[T: (Material, Assignment, Event)](
+def _read[T: (Material, Assignment, Event, Grade)](
     connection: sqlite3.Connection, model: type[T], query: str, course_id: int
 ) -> list[T]:
     columns = ", ".join(field.name for field in fields(model))
@@ -131,10 +149,14 @@ def read_events(connection: sqlite3.Connection, course_id: int) -> list[Event]:
     return _read(connection, Event, "FROM events WHERE course_id = ?", course_id)
 
 
+def read_grades(connection: sqlite3.Connection, course_id: int) -> list[Grade]:
+    return _read(connection, Grade, "FROM grades WHERE course_id = ?", course_id)
+
+
 def _save(
     connection: sqlite3.Connection,
     table: str,
-    items: Iterable[Material | Assignment | Event],
+    items: Iterable[Material | Assignment | Event | Grade],
 ) -> None:
     """Inserts or updates. Column names come from our own dataclasses."""
     for item in items:
@@ -157,8 +179,12 @@ def save_course_snapshot(
     events: list[Event],
     changes: list[Change],
     now: int,
+    grades: list[Grade] | None = None,
 ) -> None:
-    """Saves the current snapshot of a course in one transaction: all or nothing."""
+    """Saves the current snapshot of a course in one transaction: all or nothing.
+
+    `grades=None` means they could not be read: the saved ones are kept.
+    """
     with connection:
         # A changed file loses its local path so that it is downloaded again.
         connection.executemany(
@@ -178,12 +204,39 @@ def save_course_snapshot(
             )
         connection.execute("DELETE FROM events WHERE course_id = ?", (course_id,))
         _save(connection, "events", events)
+        if grades is not None:
+            connection.execute("DELETE FROM grades WHERE course_id = ?", (course_id,))
+            _save(connection, "grades", grades)
         connection.executemany(
             "INSERT INTO changes (detected, kind, change, course_id, title, detail)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             [(now, c.kind, c.change, c.course_id, c.title, c.detail) for c in changes],
         )
         connection.execute("UPDATE courses SET synced = 1 WHERE id = ?", (course_id,))
+
+
+# --- Attendance ---
+
+
+def save_attendance(
+    connection: sqlite3.Connection,
+    course_id: int,
+    total_hours: float,
+    required_percent: float,
+    missed_hours: float,
+) -> None:
+    with connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO attendance "
+            "(course_id, total_hours, required_percent, missed_hours) VALUES (?, ?, ?, ?)",
+            (course_id, total_hours, required_percent, missed_hours),
+        )
+
+
+def read_attendance(connection: sqlite3.Connection, course_id: int) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT * FROM attendance WHERE course_id = ?", (course_id,)
+    ).fetchone()
 
 
 # --- Downloads ---

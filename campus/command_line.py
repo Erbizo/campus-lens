@@ -15,8 +15,10 @@ from pathlib import Path
 import httpx
 
 from campus import (
+    attendance,
     authentication,
     campus_config,
+    campus_report,
     course_sync,
     local_database,
     text_extraction,
@@ -29,17 +31,33 @@ from campus.moodle_client import MoodleClient, MoodleError, create_http
 def command_courses(
     client: MoodleClient, connection: sqlite3.Connection, follow: list[int] | None
 ) -> None:
-    user_id = client.call("core_webservice_get_site_info")["userid"]
-    # returnusercount=0: we do not need to know how many students there are.
-    response = client.call(
-        "core_enrol_get_users_courses", userid=user_id, returnusercount=0
-    )
-    local_database.save_courses(connection, course_sync.read_courses(response))
+    course_sync.update_courses(client, connection)
     if follow is not None:
         local_database.follow(connection, follow)
     for course in local_database.read_courses(connection):
         mark = "x" if course["followed"] else " "
         print(f"[{mark}] {course['id']:>6}  {course['name']}")
+
+
+def command_functions(client: MoodleClient) -> None:
+    """Moodle functions this campus allows to your token. Only the names are shown:
+    the rest of the response (your name, username...) is left out."""
+    info = client.call("core_webservice_get_site_info")
+    for name in sorted(function["name"] for function in info.get("functions", [])):
+        print(name)
+
+
+def command_report(client: MoodleClient, connection: sqlite3.Connection) -> int:
+    followed = local_database.read_courses(connection, only_followed=True)
+    if not followed:
+        print("You do not follow any course. Choose with: courses --follow ID [ID ...]")
+        return 1
+    print(
+        "Only counts: no names of people, courses or files, and no grades. Read it\n"
+        "before sharing it.\n"
+    )
+    print(campus_report.build(client, [c["id"] for c in followed], int(time.time())))
+    return 0
 
 
 def command_sync(
@@ -48,7 +66,7 @@ def command_sync(
     if not local_database.read_courses(connection, only_followed=True):
         print("You do not follow any course. Choose with: courses --follow ID [ID ...]")
         return 1
-    print("Synchronising, with a 1 s pause between requests...")
+    print("Synchronising. The first time it can take several minutes...")
     result = course_sync.synchronize(client, connection, campus.files, int(time.time()))
     print(f"Changes: {result.changes}. Downloaded: {result.downloaded}.")
     for error in result.errors:
@@ -113,6 +131,45 @@ def command_assignments(connection: sqlite3.Connection) -> None:
         print(f"{format_date(event.date):<16}  {event.title} · {course}")
 
 
+def command_grades(connection: sqlite3.Connection) -> None:
+    for course in local_database.read_courses(connection, only_followed=True):
+        grades = local_database.read_grades(connection, course["id"])
+        if not grades:
+            continue
+        print(f"\n{course['name']}")
+        for grade in sorted(grades, key=lambda g: g.graded):
+            print(f"  {format_date(grade.graded):<16}  {grade.detail:<14} {grade.title}")
+            if feedback := text_extraction.html_to_markdown(grade.feedback):
+                print("      " + feedback.replace("\n", "\n      "))
+
+
+def command_attendance(connection: sqlite3.Connection, args: argparse.Namespace) -> int:
+    values = (args.hours, args.required, args.missed)
+    if args.course is not None:
+        if None in values:
+            print("To save a course give --hours, --required and --missed.")
+            return 1
+        if args.course not in {c["id"] for c in local_database.read_courses(connection)}:
+            print(f"You are not enrolled in course {args.course}.")
+            return 1
+        attendance.check(*values)  # ValueError is shown by main
+        local_database.save_attendance(connection, args.course, *values)
+    for course in local_database.read_courses(connection, only_followed=True):
+        saved = local_database.read_attendance(connection, course["id"])
+        if saved is None:
+            print(f"{course['id']:>6}  {course['name']}: no data, use --course {course['id']}")
+            continue
+        result = attendance.calculate(
+            saved["total_hours"], saved["required_percent"], saved["missed_hours"]
+        )
+        print(
+            f"{course['id']:>6}  {course['name']}: {saved['missed_hours']:g} of "
+            f"{saved['total_hours']:g} h missed, {saved['required_percent']:g} % "
+            f"required · {attendance.describe(result)}"
+        )
+    return 0
+
+
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="campus.command_line")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -121,9 +178,23 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     )
     courses.add_argument("--follow", type=int, nargs="+", metavar="ID")
     commands.add_parser("sync", help="synchronise the courses you follow")
+    commands.add_parser(
+        "functions", help="Moodle functions this campus allows (to plan new features)"
+    )
+    commands.add_parser(
+        "report", help="anonymous summary of what your campus uses, to share if you want"
+    )
     changes = commands.add_parser("changes", help="changes not seen yet")
     changes.add_argument("--mark-seen", action="store_true")
     commands.add_parser("assignments", help="assignments and other dates")
+    commands.add_parser("grades", help="your grades and the teacher's feedback")
+    attend = commands.add_parser(
+        "attendance", help="attendance and hours you can still miss"
+    )
+    attend.add_argument("--course", type=int, metavar="ID", help="course to save")
+    attend.add_argument("--hours", type=float, help="total hours of the module")
+    attend.add_argument("--required", type=float, help="attendance required, in %%")
+    attend.add_argument("--missed", type=float, help="hours you have missed")
     extract = commands.add_parser("extract", help="turn course materials into Markdown")
     extract.add_argument("--all", action="store_true", help="redo every .md file")
     return parser.parse_args(argv)
@@ -138,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     with closing(local_database.connect(campus.database)) as connection:
         try:
-            # These three work with what is already synchronised: no token, no network.
+            # These work with what is already saved: no token, no network.
             if args.command == "changes":
                 command_changes(connection, args.mark_seen)
                 return 0
@@ -147,6 +218,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.command == "extract":
                 return command_extract(connection, campus, args.all)
+            if args.command == "grades":
+                command_grades(connection)
+                return 0
+            if args.command == "attendance":
+                return command_attendance(connection, args)
 
             print(f"Campus: {campus.url}")
             token = authentication.read_token(campus.url)
@@ -157,6 +233,11 @@ def main(argv: list[str] | None = None) -> int:
                 client = MoodleClient(http, token)
                 if args.command == "sync":
                     return command_sync(client, connection, campus)
+                if args.command == "report":
+                    return command_report(client, connection)
+                if args.command == "functions":
+                    command_functions(client)
+                    return 0
                 command_courses(client, connection, args.follow)
                 return 0
         except MoodleError as error:
@@ -165,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("The token has expired. Run: uv run setup_campus.py")
         except httpx.HTTPError as error:
             print(f"Could not connect to the campus: {error}")
+        except (OSError, sqlite3.OperationalError) as error:  # e.g. the disk is full
+            print(f"Could not save on this computer: {error}")
         except ValueError as error:
             print(error)
         except KeyboardInterrupt:

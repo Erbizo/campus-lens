@@ -1,5 +1,7 @@
 """The server is tested with the SDK's in-memory client: no processes, no network."""
 
+import errno
+import re
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -10,7 +12,7 @@ from mcp import Client
 
 from campus import campus_config, local_database
 from campus.campus_config import Campus
-from campus.models import Assignment, Change, Event, Material
+from campus.models import Assignment, Change, Event, Grade, Material
 from mcp_server import campus_server
 
 pytestmark = pytest.mark.anyio
@@ -44,11 +46,12 @@ def environment(campus: Campus, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     event = Event(3, 1, "Exam", "quiz", 1_800_000_000)
     change = Change("assignment", "new", 1, "Lab report", "")
+    grade = Grade(7, 1, 10, "Already done", "assign", "8.50", 10, "<p>Good <b>work</b></p>", 0)
     with closing(local_database.connect(campus.database)) as connection:
         local_database.save_courses(connection, {1: "Biology", 2: LONG_COURSE})
         local_database.follow(connection, [1, 2])
         local_database.save_course_snapshot(
-            connection, 1, [attachment], [submitted, pending], [event], [change], 0
+            connection, 1, [attachment], [submitted, pending], [event], [change], 0, [grade]
         )
         local_database.save_local_path(
             connection, attachment.id, "Biology/Assignments/Lab report/a.pdf"
@@ -78,6 +81,11 @@ async def test_only_the_agreed_tools_exist() -> None:
         "assignment_details",
         "search_materials",
         "read_material",
+        "list_grades",
+        "attendance_status",
+        "set_attendance",
+        "list_courses",
+        "follow_courses",
     }
 
 
@@ -90,16 +98,28 @@ async def test_without_a_campus_every_tool_points_to_setup() -> None:
         ("assignment_details", {"assignment_id": 2}),
         ("search_materials", {"query": "x"}),
         ("read_material", {"path": f"{TEXT}/a.md"}),
+        ("list_grades", {}),
+        ("attendance_status", {}),
+        ("list_courses", {}),
+        ("follow_courses", {"course_ids": [1]}),
+        (
+            "set_attendance",
+            {"course": "bio", "total_hours": 1, "required_percent": 80, "missed_hours": 0},
+        ),
     ):
         is_error, text = await call(tool, **arguments)
         assert is_error and "setup_campus.py" in text, tool
 
 
-async def test_switching_campus_needs_no_restart(campus: Campus) -> None:
+async def test_switching_campus_needs_no_restart(
+    campus: Campus, monkeypatch: pytest.MonkeyPatch
+) -> None:
     other = "https://example.org/moodle"
     campus_config.save_config(other, [campus.url, other])
-    is_error, text = await call("list_assignments")
-    assert is_error and "none" in text  # the other campus follows no course yet
+    for tool in ("list_assignments", "sync_campus"):  # no course is followed there yet
+        monkeypatch.setattr(campus_server, "create_http", lambda url: httpx.Client())
+        is_error, text = await call(tool)
+        assert is_error and "/courses" in text
     campus_config.save_config(campus.url, [campus.url, other])
     is_error, text = await call("list_assignments")
     assert not is_error and "Lab report" in text
@@ -112,6 +132,32 @@ async def test_changes_are_only_marked_seen_on_request() -> None:
     assert await call("list_changes") == (False, "There are no pending changes.")
 
 
+async def test_list_grades_gives_grade_and_feedback() -> None:
+    is_error, text = await call("list_grades", course="biology")
+    assert not is_error
+    assert "== Biology: 1 graded ==" in text
+    assert "8.50 / 10 · Already done" in text and "Feedback: Good **work**" in text
+
+
+async def test_attendance_is_saved_and_calculated() -> None:
+    _, text = await call("attendance_status", course="biology")
+    assert "no data" in text
+    is_error, text = await call(
+        "set_attendance", course="o", total_hours=160, required_percent=80, missed_hours=6
+    )
+    assert is_error and "several courses" in text
+    is_error, text = await call(
+        "set_attendance", course="bio", total_hours=160, required_percent=120, missed_hours=6
+    )
+    assert is_error and "percentage" in text
+    is_error, text = await call(
+        "set_attendance", course="bio", total_hours=160, required_percent=80, missed_hours=6
+    )
+    assert not is_error and "you can miss 26 h more" in text
+    _, text = await call("attendance_status", course="biology")
+    assert "6 of 160 h missed, 80 % required" in text
+
+
 async def test_list_assignments_hides_submitted_ones_unless_asked() -> None:
     _, text = await call("list_assignments", course="biology")
     assert "id 2 · no date" in text and "Exam" in text
@@ -120,6 +166,12 @@ async def test_list_assignments_hides_submitted_ones_unless_asked() -> None:
     assert text.index("Already done") < text.index("Lab report")  # no date, last
     is_error, text = await call("list_assignments", course="Physics")
     assert is_error and "Biology" in text
+
+
+async def test_list_assignments_says_what_time_it_is() -> None:
+    """/due-soon needs it, and the `date` command does not work in every terminal."""
+    _, text = await call("list_assignments")
+    assert re.match(r"Now: [A-Z][a-z]+day \d{4}-\d\d-\d\d \d\d:\d\d\n", text)
 
 
 async def test_assignment_details_gives_description_and_attachments() -> None:
@@ -174,6 +226,16 @@ async def test_search_filters_by_course_even_if_the_folder_is_shortened() -> Non
     write("Biology/Materials/T/t.md", "activity")
     _, text = await call("search_materials", query="activity", course="final")
     assert "Pages found: 1." in text and folder in text
+
+
+async def test_search_finds_a_renamed_course(campus: Campus) -> None:
+    """What was already downloaded stays in the folder with the old name."""
+    write("Biology/Assignments/Lab report/a.pdf.md", "photosynthesis")
+    with closing(local_database.connect(campus.database)) as connection:
+        local_database.save_courses(connection, {1: "Biology 2026-27"})
+    write("Biology 2026-27/Materials/New/b.pdf.md", "photosynthesis")
+    _, text = await call("search_materials", query="photosynthesis", course="2026")
+    assert "Pages found: 2." in text
 
 
 async def test_search_limits_the_results() -> None:
@@ -255,6 +317,54 @@ async def test_sync_without_or_with_expired_token_points_to_setup(
     monkeypatch.setattr(campus_server.authentication, "read_token", lambda url: None)
     is_error, text = await call("sync_campus")
     assert is_error and "setup_campus.py" in text
+
+
+async def test_courses_are_chosen_from_the_chat(monkeypatch: pytest.MonkeyPatch) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if b"get_site_info" in request.content:
+            return httpx.Response(200, json={"userid": 5, "fullname": "PRIVATE NAME"})
+        courses = [{"id": 1, "fullname": "Biology"}, {"id": 3, "fullname": "R&amp;D"}]
+        return httpx.Response(200, json=courses)
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        campus_server, "create_http", lambda url: httpx.Client(base_url=url, transport=transport)
+    )
+    is_error, text = await call("list_courses")
+    assert not is_error and "PRIVATE" not in text and TOKEN not in text
+    assert "id 1 · [followed] Biology" in text and "id 3 · [not followed] R&D" in text
+
+    is_error, text = await call("follow_courses", course_ids=[1, 3])
+    assert not is_error and "Followed: Biology; R&D." in text
+    assert f"No longer followed: {LONG_COURSE}." in text
+    _, text = await call("list_courses")
+    assert "id 3 · [followed] R&D" in text
+
+
+async def test_a_wrong_selection_of_courses_changes_nothing(campus: Campus) -> None:
+    for ids in ([1, 99], []):
+        is_error, text = await call("follow_courses", course_ids=ids)
+        assert is_error, ids
+    with closing(local_database.connect(campus.database)) as connection:
+        followed = local_database.read_courses(connection, only_followed=True)
+    assert [c["id"] for c in followed] == [1, 2]
+
+
+async def test_list_courses_explains_what_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    expired = {"errorcode": "invalidtoken", "message": "Invalid token"}
+    fake_campus(monkeypatch, httpx.Response(200, json=expired))
+    is_error, text = await call("list_courses")
+    assert is_error and "setup_campus.py" in text and TOKEN not in text
+
+
+async def test_sync_with_a_full_disk_explains_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    fake_campus(monkeypatch, httpx.Response(200))
+    monkeypatch.setattr(campus_server.course_sync, "synchronize", fail)
+    is_error, text = await call("sync_campus")
+    assert is_error and "No space left on device" in text
 
 
 async def test_sync_without_connection_explains_it(

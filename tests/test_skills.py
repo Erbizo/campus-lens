@@ -10,9 +10,13 @@ from mcp import Client
 from mcp_server import campus_server
 
 CLAUDE = Path(__file__).resolve().parents[1] / ".claude"
+# Only the project's own: the user may add more (see the user guide).
+NAMES = (
+    "sync", "courses", "whats-new", "assignments", "due-soon", "grades", "attendance"
+)
 SKILLS = {
-    path.parent.name: path.read_text(encoding="utf-8")
-    for path in (CLAUDE / "skills").glob("*/SKILL.md")
+    name: (CLAUDE / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+    for name in NAMES
 }
 
 
@@ -22,7 +26,6 @@ def anyio_backend() -> str:
 
 
 def test_only_the_user_can_start_sync() -> None:
-    assert set(SKILLS) == {"sync", "whats-new", "assignments", "due-soon"}
     user_only = {
         name
         for name, text in SKILLS.items()
@@ -38,6 +41,12 @@ async def test_the_tools_they_mention_exist() -> None:
     for name, text in SKILLS.items():
         mentioned = set(re.findall(r"mcp__campus__(\w+)", text))
         assert mentioned and mentioned <= tools, name
+
+
+def test_no_skill_runs_a_terminal_command() -> None:
+    """On Windows without Git they run in PowerShell, where `date '+%A'` fails."""
+    for name, text in SKILLS.items():
+        assert "!`" not in text and "Bash(" not in text, name
 
 
 def test_browser_and_desktop_stay_blocked() -> None:

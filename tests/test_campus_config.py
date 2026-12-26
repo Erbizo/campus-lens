@@ -13,6 +13,11 @@ from campus.campus_config import NoActiveCampus
         ("  https://Moodle.Example.com/  ", "https://moodle.example.com"),
         ("https://example.org/moodle/", "https://example.org/moodle"),
         ("HTTPS://example.org:8443/campus", "https://example.org:8443/campus"),
+        # The address copied from the browser on the login page or the dashboard.
+        ("https://example.org/a/b/login/login.php", "https://example.org/a/b"),
+        ("https://moodle.example.com/login/index.php", "https://moodle.example.com"),
+        ("https://moodle.example.com/my/courses.php", "https://moodle.example.com"),
+        ("https://moodle.example.com/index.php", "https://moodle.example.com"),
     ],
 )
 def test_valid_addresses_are_normalised(typed: str, stored: str) -> None:

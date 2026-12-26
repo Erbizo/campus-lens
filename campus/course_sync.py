@@ -2,11 +2,15 @@
 
 import hashlib
 import re
+import shutil
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from html import unescape
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from campus import local_database
 from campus.models import (
@@ -15,19 +19,39 @@ from campus.models import (
     Assignment,
     Change,
     Event,
+    Grade,
     Material,
 )
-from campus.moodle_client import MoodleClient, MoodleError
+from campus.moodle_client import TOO_MANY_REQUESTS, MoodleClient, MoodleError
 
 # Forums, chats, wikis, glossaries and workshops are left out: they carry
 # data about classmates.
 MATERIAL_TYPES = frozenset({"resource", "folder", "page", "book", "url", "label"})
-MAX_FILE_SIZE = 50 * 1024 * 1024
+MB = 1024 * 1024
+MAX_FILE_SIZE = 50 * MB
+# Files are not downloaded if they would leave less than this. A full disk makes the
+# whole computer fail, and the database and the text versions need some room too.
+MIN_FREE_SPACE = 500 * MB
 FOLDER_NAME_LENGTH = 60
+# Of a downloaded file, with its folders. Without a special setting, Windows allows 259
+# characters (247 for a folder), and the text version adds ".md.part" to the name.
+MAX_PATH_LENGTH = 240
 STATUS_CHECK_DAYS = 30
 EVENTS_PER_PAGE = 50
 STATUSES = {"submitted": "submitted", "draft": "draft"}
 NOT_SUBMITTED = "not submitted"
+# Activities and items the teacher adds by hand (e.g. an exam). Categories and the
+# course total are left out: they change with every grade and would only add noise.
+GRADE_ITEM_TYPES = frozenset({"mod", "manual"})
+# The teacher hides the grade report of the course: normal, not an error.
+HIDDEN_GRADES = "nopermissiontoviewgrades"
+# What can go wrong with one request. It is recorded and the sync carries on.
+FAILURES = (MoodleError, httpx.HTTPError)
+# Except these: every other request would fail too, or annoy the campus.
+STOP_EVERYTHING = frozenset({"invalidtoken", TOO_MANY_REQUESTS})
+# In a row, downloading the files of one course. Each one can take 30 s: without a
+# limit, losing the connection with hundreds of files left would mean hours.
+MAX_NETWORK_FAILURES = 3
 RESERVED_NAMES = re.compile(r"(CON|PRN|AUX|NUL|COM\d|LPT\d)(\..*)?", re.IGNORECASE)
 
 
@@ -35,6 +59,7 @@ RESERVED_NAMES = re.compile(r"(CON|PRN|AUX|NUL|COM\d|LPT\d)(\..*)?", re.IGNORECA
 class Result:
     changes: int = 0
     downloaded: int = 0
+    no_space: int = 0  # files left for when there is disk space
     errors: list[str] = field(default_factory=list)
 
 
@@ -42,7 +67,8 @@ class Result:
 
 
 def read_courses(response: list[dict[str, Any]]) -> dict[int, str]:
-    return {course["id"]: course["fullname"] for course in response}
+    # Moodle sends names as HTML: "R&amp;D".
+    return {course["id"]: unescape(course["fullname"]) for course in response}
 
 
 def read_materials(course_id: int, sections: list[dict[str, Any]]) -> list[Material]:
@@ -57,8 +83,8 @@ def read_materials(course_id: int, sections: list[dict[str, Any]]) -> list[Mater
                 id=str(module["id"]),
                 course_id=course_id,
                 cmid=module["id"],
-                section=section["name"],
-                title=module["name"],
+                section=unescape(section["name"]),
+                title=unescape(module["name"]),
                 module_type=module["modname"],
             )
             if base.module_type == "label":
@@ -77,7 +103,7 @@ def read_attachments(assignment: dict[str, Any]) -> list[Material]:
         course_id=assignment["course"],
         cmid=assignment["cmid"],
         section="Assignments",
-        title=assignment["name"],
+        title=unescape(assignment["name"]),
         module_type="assign",
     )
     return [
@@ -107,7 +133,7 @@ def read_assignment(data: dict[str, Any]) -> Assignment:
         id=data["id"],
         course_id=data["course"],
         cmid=data["cmid"],
-        title=data["name"],
+        title=unescape(data["name"]),
         description=(data.get("intro") or "") + (data.get("activity") or ""),
         opens=data["allowsubmissionsfromdate"],
         due=data["duedate"],
@@ -129,16 +155,57 @@ def read_submission_status(response: dict[str, Any]) -> tuple[str, int]:
 def read_events(events: list[dict[str, Any]]) -> list[Event]:
     """Course dates that are not assignments (those come through their own function)."""
     return [
-        Event(e["id"], e["course"]["id"], e["name"], e["modulename"], e["timesort"])
+        Event(
+            e["id"], e["course"]["id"], unescape(e["name"]), e["modulename"], e["timesort"]
+        )
         for e in events
         if e.get("course") and e.get("modulename") not in (None, "", "assign")
     ]
 
 
+def read_grade(item: dict[str, Any]) -> tuple[str, float]:
+    """The grade as plain text, and its maximum (0 if it makes no sense).
+
+    Since 4.0 Moodle may put an icon (HTML) before the grade. In a scale ("Pass") the
+    maximum is the number of options, so only a number is "out of" something.
+    """
+    grade = unescape(re.sub(r"<[^>]*>", "", item.get("gradeformatted") or "")).strip()
+    is_number = re.fullmatch(r"-?[\d.,\s]+", grade)
+    return grade or "-", (item.get("grademax") or 0) if is_number else 0
+
+
+def read_grades(course_id: int, response: dict[str, Any]) -> list[Grade]:
+    """Only the items that already have a grade or feedback: a new one means
+    "you have been graded". Class average, rank and number of students are left out."""
+    grades = []
+    for report in response.get("usergrades", []):
+        for item in report.get("gradeitems", []):
+            feedback = item.get("feedback") or ""
+            if item.get("itemtype") not in GRADE_ITEM_TYPES:
+                continue
+            if item.get("graderaw") is None and not feedback:
+                continue
+            grade, maximum = read_grade(item)
+            grades.append(
+                Grade(
+                    id=item["id"],
+                    course_id=course_id,
+                    cmid=item.get("cmid") or 0,
+                    title=unescape(item.get("itemname") or ""),
+                    module_type=item.get("itemmodule") or "",
+                    grade=grade,
+                    maximum=maximum,
+                    feedback=feedback,
+                    graded=item.get("gradedategraded") or 0,
+                )
+            )
+    return grades
+
+
 # --- Changes ---
 
 
-def compare[T: (Material, Assignment, Event)](
+def compare[T: (Material, Assignment, Event, Grade)](
     before: Sequence[T], now: Sequence[T]
 ) -> list[Change]:
     """Differences between two snapshots of the same course, grouped by activity."""
@@ -191,32 +258,50 @@ def clean_name(name: str, max_length: int = 80) -> str:
     return f"{base}-{mark}{extension}"
 
 
-def path_for(material: Material, course_name: str) -> Path:
+def path_for(
+    material: Material, course_name: str, max_length: int = MAX_PATH_LENGTH
+) -> Path:
     """Path relative to the files folder: course / Assignments or Materials /
-    activity / file."""
-    folders = [part for part in material.folder.split("/") if part]
-    return Path(
+    activity / file. The names are shortened only if they do not fit in `max_length`."""
+    # The course folder is never shortened further: search_materials looks for it.
+    base = Path(
         clean_name(course_name, FOLDER_NAME_LENGTH),
         "Assignments" if material.module_type == "assign" else "Materials",
+    )
+    folders = [part for part in material.folder.split("/") if part]
+    path = base.joinpath(
         clean_name(material.title, FOLDER_NAME_LENGTH),
         *(clean_name(folder, FOLDER_NAME_LENGTH) for folder in folders),
         clean_name(material.filename),
     )
+    for length in (40, 28, 18):
+        if len(str(path)) <= max_length:
+            break
+        path = base.joinpath(
+            clean_name(material.title, length),
+            *([clean_name("/".join(folders), length)] if folders else []),
+            clean_name(material.filename, length),
+        )
+    return path
 
 
-def free_path(material: Material, course_name: str, taken: dict[str, str]) -> Path:
-    """Like `path_for`, but never overwrites the file of another material.
+def free_path(
+    material: Material, course_name: str, taken: dict[str, str], root: Path
+) -> Path:
+    """Like `path_for`, for a file inside `root`, but never overwrites the file of
+    another material.
 
     The activity id is added to its folder only if the path already belongs to
     another one.
     """
-    path = path_for(material, course_name)
+    max_length = MAX_PATH_LENGTH - len(str(root.resolve())) - 1
+    path = path_for(material, course_name, max_length)
     # On Windows "A.pdf" and "a.pdf" are the same file.
     used = {p.lower() for id_, p in taken.items() if id_ != material.id}
     if path.as_posix().lower() not in used:
         return path
     title = f"{material.title} ({material.cmid})"
-    return path_for(replace(material, title=title), course_name)
+    return path_for(replace(material, title=title), course_name, max_length)
 
 
 def _download_pending(
@@ -227,6 +312,7 @@ def _download_pending(
     result: Result,
 ) -> None:
     paths = local_database.local_paths(connection)
+    network_failures = 0
     for material in local_database.read_materials(connection, course["id"]):
         local = paths.get(material.id)
         if local and (root / local).exists():
@@ -234,15 +320,31 @@ def _download_pending(
         # External links and huge files stay as links only.
         if not material.url.startswith(client.files_url) or material.size > MAX_FILE_SIZE:
             continue
-        relative = free_path(material, course["name"], paths)
+        if shutil.disk_usage(root).free - material.size < MIN_FREE_SPACE:
+            result.no_space += 1
+            continue
+        relative = free_path(material, course["name"], paths, root)
         destination = root / relative
         if not destination.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Path outside the files folder: {destination}")
         try:
             client.download(material.url, destination)
-        except MoodleError as error:
+        # OSError: e.g. on Windows, the old version is open in another program.
+        except (*FAILURES, OSError) as error:
             _record_error(result, material.title, error)
+            # A web page instead of the file (not_json): a firewall or maintenance.
+            is_network = isinstance(error, httpx.HTTPError) or (
+                isinstance(error, MoodleError) and error.code == "not_json"
+            )
+            network_failures = network_failures + 1 if is_network else 0
+            if network_failures == MAX_NETWORK_FAILURES:
+                result.errors.append(
+                    f"{course['name']}: the connection keeps failing, so its other "
+                    "files are left for the next sync"
+                )
+                return
             continue
+        network_failures = 0
         paths[material.id] = relative.as_posix()
         local_database.save_local_path(connection, material.id, paths[material.id])
         result.downloaded += 1
@@ -251,11 +353,24 @@ def _download_pending(
 # --- Orchestration ---
 
 
-def _record_error(result: Result, where: str, error: MoodleError) -> None:
-    """Records the error and carries on, unless the token is no longer valid."""
-    if error.code == "invalidtoken":
+def _record_error(
+    result: Result, where: str, error: MoodleError | httpx.HTTPError | OSError
+) -> None:
+    """Records the error and carries on, unless it makes no sense to go on."""
+    if isinstance(error, MoodleError) and error.code in STOP_EVERYTHING:
         raise error
-    result.errors.append(f"{where}: {error}")
+    # Some network errors carry no message, only their type.
+    result.errors.append(f"{where}: {str(error) or type(error).__name__}")
+
+
+def update_courses(client: MoodleClient, connection: sqlite3.Connection) -> None:
+    """Brings the list of your courses up to date, without changing which ones you follow."""
+    user_id = client.call("core_webservice_get_site_info")["userid"]
+    # returnusercount=0: we do not need to know how many students there are.
+    response = client.call(
+        "core_enrol_get_users_courses", userid=user_id, returnusercount=0
+    )
+    local_database.save_courses(connection, read_courses(response))
 
 
 def _fetch_events(client: MoodleClient, now: int) -> list[Event]:
@@ -274,12 +389,19 @@ def _fetch_events(client: MoodleClient, now: int) -> list[Event]:
         last = page[-1]["id"]
 
 
-def _fetch_assignments(client: MoodleClient, course_id: int) -> list[dict[str, Any]]:
-    response = client.call("mod_assign_get_assignments", courseids=[course_id])
-    # Without access, Moodle gives no error: it leaves the course out. That must not
-    # be mistaken for "the teacher removed every assignment".
-    if not response["courses"]:
-        raise MoodleError("no_access", "Moodle does not return the course assignments")
+def _fetch_assignments(
+    client: MoodleClient, course: sqlite3.Row, result: Result
+) -> list[dict[str, Any]] | None:
+    """None if they cannot be read."""
+    try:
+        response = client.call("mod_assign_get_assignments", courseids=[course["id"]])
+        # Without access, Moodle gives no error: it leaves the course out. That must
+        # not be mistaken for "the teacher removed every assignment".
+        if not response["courses"]:
+            raise MoodleError("no_access", "Moodle does not return the course assignments")
+    except FAILURES as error:
+        _record_error(result, f"{course['name']} (assignments)", error)
+        return None
     return response["courses"][0]["assignments"]
 
 
@@ -309,18 +431,34 @@ def _with_status(
         response = client.call(
             "mod_assign_get_submission_status", assignid=assignment.id
         )
-    except MoodleError as error:
+    except FAILURES as error:
         _record_error(result, assignment.title, error)
         return assignment
     status, extension = read_submission_status(response)
     return replace(assignment, status=status, extension=extension)
 
 
+def _fetch_grades(
+    client: MoodleClient, course: sqlite3.Row, user_id: int, result: Result
+) -> list[Grade] | None:
+    """None if they cannot be read (e.g. the course hides the grade report)."""
+    try:
+        response = client.call(
+            "gradereport_user_get_grade_items", courseid=course["id"], userid=user_id
+        )
+    except FAILURES as error:
+        if not (isinstance(error, MoodleError) and error.code == HIDDEN_GRADES):
+            _record_error(result, f"{course['name']} (grades)", error)
+        return None
+    return read_grades(course["id"], response)
+
+
 def _sync_course(
     client: MoodleClient,
     connection: sqlite3.Connection,
     course: sqlite3.Row,
-    events: list[Event],
+    events: list[Event] | None,
+    user_id: int,
     now: int,
     result: Result,
 ) -> None:
@@ -328,28 +466,41 @@ def _sync_course(
     sections = client.call("core_course_get_contents", courseid=course_id)
     if not sections:
         raise MoodleError("empty_course", "Moodle returns no sections")
-    assignment_data = _fetch_assignments(client, course_id)
+    assignment_data = _fetch_assignments(client, course, result)
 
-    materials = read_materials(course_id, sections)
-    for data in assignment_data:
-        materials.extend(read_attachments(data))
+    materials_before = local_database.read_materials(connection, course_id)
     assignments_before = local_database.read_assignments(connection, course_id)
-    previous = {a.id: a for a in assignments_before}
-    assignments = [
-        _with_status(client, assignment, previous.get(assignment.id), now, result)
-        for assignment in map(read_assignment, assignment_data)
-    ]
+    events_before = local_database.read_events(connection, course_id)
+    materials = read_materials(course_id, sections)
+    # What could not be read stays as it was saved: it has not been removed.
+    if events is None:
+        events = events_before
+    if assignment_data is None:
+        assignments = assignments_before
+        materials.extend(m for m in materials_before if m.module_type == "assign")
+    else:
+        for data in assignment_data:
+            materials.extend(read_attachments(data))
+        previous = {a.id: a for a in assignments_before}
+        assignments = [
+            _with_status(client, assignment, previous.get(assignment.id), now, result)
+            for assignment in map(read_assignment, assignment_data)
+        ]
+    grades = _fetch_grades(client, course, user_id, result)
 
     changes: list[Change] = []
     if course["synced"]:  # the first time everything would be "new"
-        changes += compare(local_database.read_materials(connection, course_id), materials)
+        changes += compare(materials_before, materials)
         changes += compare(assignments_before, assignments)
         # An event disappears when its date passes or it is completed: not news.
-        event_changes = compare(local_database.read_events(connection, course_id), events)
+        event_changes = compare(events_before, events)
         changes += [c for c in event_changes if c.change != "removed"]
+        if grades is not None:
+            grade_changes = compare(local_database.read_grades(connection, course_id), grades)
+            changes += [c for c in grade_changes if c.change != "removed"]
 
     local_database.save_course_snapshot(
-        connection, course_id, materials, assignments, events, changes, now
+        connection, course_id, materials, assignments, events, changes, now, grades
     )
     result.changes += len(changes)
 
@@ -359,14 +510,29 @@ def synchronize(
 ) -> Result:
     """Synchronises the followed courses. If one fails, it carries on with the rest."""
     result = Result()
+    root.mkdir(parents=True, exist_ok=True)
     courses = local_database.read_courses(connection, only_followed=True)
-    events = _fetch_events(client, now)
+    user_id = client.call("core_webservice_get_site_info")["userid"]
+    events: list[Event] | None = None  # None = the calendar could not be read
+    try:
+        events = _fetch_events(client, now)
+    except FAILURES as error:
+        _record_error(result, "Calendar", error)
     for course in courses:
-        own_events = [e for e in events if e.course_id == course["id"]]
+        own_events = None
+        if events is not None:
+            own_events = [e for e in events if e.course_id == course["id"]]
         try:
-            _sync_course(client, connection, course, own_events, now, result)
-        except MoodleError as error:
+            _sync_course(client, connection, course, own_events, user_id, now, result)
+        except FAILURES as error:
             _record_error(result, course["name"], error)
             continue
         _download_pending(client, connection, root, course, result)
+    if result.no_space:
+        free = shutil.disk_usage(root).free // MB
+        result.errors.append(
+            f"Disk space: {result.no_space} files were not downloaded, because only "
+            f"{free} MB are free and {MIN_FREE_SPACE // MB} MB are always left. Dates and "
+            "grades are up to date. Free some space and synchronise again to get them"
+        )
     return result

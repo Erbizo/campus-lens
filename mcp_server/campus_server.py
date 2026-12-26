@@ -13,7 +13,8 @@ import time
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -24,6 +25,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from campus import (
+    attendance,
     authentication,
     campus_config,
     course_sync,
@@ -48,8 +50,8 @@ The user's Moodle campus, already synchronised on this computer.
   and the page or slide.
 - If a material says OPEN THE ORIGINAL, open the original file named in its header.
 - Paths are relative to the project folder.
-- sync_campus makes requests to the campus with the user's account: only if the user
-  asks for it.
+- sync_campus and list_courses make requests to the campus with the user's account:
+  sync_campus only if the user asks for it, list_courses only to choose courses.
 """
 
 mcp = MCPServer("campus", instructions=INSTRUCTIONS, log_level="WARNING")
@@ -67,6 +69,9 @@ USES_THE_CAMPUS = ToolAnnotations(
 _syncing = threading.Lock()
 
 Course = Annotated[str, Field(description="Part of the course name; empty = all")]
+NO_COURSES = (
+    "No course is followed yet. The user can choose them in this chat with /courses"
+)
 
 
 def _campus() -> Campus:
@@ -89,11 +94,96 @@ def normalize_text(text: str) -> str:
 
 def _choose_courses(connection: sqlite3.Connection, course: str) -> list[sqlite3.Row]:
     followed = local_database.read_courses(connection, only_followed=True)
+    if not followed:
+        raise ToolError(NO_COURSES)
     chosen = [c for c in followed if normalize_text(course) in normalize_text(c["name"])]
     if not chosen:
-        names = "; ".join(c["name"] for c in followed) or "none"
+        names = "; ".join(c["name"] for c in followed)
         raise ToolError(f"No course matches «{course}». Followed: {names}.")
     return chosen
+
+
+def _token(campus: Campus) -> str:
+    token = authentication.read_token(campus.url)
+    if not token:
+        raise ToolError(
+            f"There is no saved token for {campus.url}. "
+            "The user must run: uv run setup_campus.py"
+        )
+    return token
+
+
+@contextmanager
+def _explained_errors() -> Iterator[None]:
+    """What can go wrong while using the campus, in words Claude can read."""
+    try:
+        yield
+    except MoodleError as error:
+        hint = ""
+        if error.code == "invalidtoken":
+            hint = " The token has expired. The user must run: uv run setup_campus.py"
+        raise ToolError(f"Moodle returned an error: {error}.{hint}") from error
+    except httpx.HTTPError as error:
+        raise ToolError(f"Could not connect to the campus: {error}") from error
+    except (OSError, sqlite3.OperationalError) as error:  # e.g. the disk is full
+        raise ToolError(f"Could not save on this computer: {error}") from error
+
+
+# --- Courses ---
+
+
+@mcp.tool(annotations=USES_THE_CAMPUS, structured_output=False)
+def list_courses() -> str:
+    """All the user's courses on the campus, with their id and whether they are followed.
+    Only the followed ones are synchronised."""
+    campus = _campus()
+    token = _token(campus)
+    with (
+        _explained_errors(),
+        closing(_connect(campus)) as connection,
+        create_http(campus.url) as http,
+    ):
+        course_sync.update_courses(MoodleClient(http, token), connection)
+        courses = local_database.read_courses(connection)
+    return "\n".join(
+        [
+            f"Campus: {campus.url}. Courses: {len(courses)}.",
+            *(
+                f"id {c['id']} · [{'followed' if c['followed'] else 'not followed'}] "
+                f"{c['name']}"
+                for c in courses
+            ),
+        ]
+    )
+
+
+@mcp.tool(annotations=WRITES_LOCALLY, structured_output=False)
+def follow_courses(
+    course_ids: Annotated[
+        list[int],
+        Field(
+            min_length=1,
+            description="Ids given by list_courses. ALL the courses to follow, also the "
+            "ones already followed that the user wants to keep",
+        ),
+    ],
+) -> str:
+    """Replaces the selection of followed courses. Downloads and deletes nothing: the
+    content of the new ones arrives with the next synchronisation."""
+    with closing(_connect(_campus())) as connection:
+        before = local_database.read_courses(connection, only_followed=True)
+        try:
+            local_database.follow(connection, course_ids)
+        except ValueError as error:
+            raise ToolError(f"{error}. Use list_courses.") from None
+        now = local_database.read_courses(connection, only_followed=True)
+    text = f"Followed: {'; '.join(c['name'] for c in now)}."
+    if dropped := [c["name"] for c in before if c["id"] not in course_ids]:
+        text += (
+            f"\nNo longer followed: {'; '.join(dropped)}. What was downloaded stays on "
+            "this computer."
+        )
+    return text
 
 
 # --- Synchronisation ---
@@ -106,32 +196,18 @@ def sync_campus() -> str:
     if not _syncing.acquire(blocking=False):
         raise ToolError("A synchronisation is already running. Wait for it to finish.")
     try:
-        return _synchronize()
-    except MoodleError as error:
-        hint = ""
-        if error.code == "invalidtoken":
-            hint = " The token has expired. The user must run: uv run setup_campus.py"
-        raise ToolError(f"Moodle returned an error: {error}.{hint}") from error
-    except httpx.HTTPError as error:
-        raise ToolError(f"Could not connect to the campus: {error}") from error
+        with _explained_errors():
+            return _synchronize()
     finally:
         _syncing.release()
 
 
 def _synchronize() -> str:
     campus = _campus()
-    token = authentication.read_token(campus.url)
-    if not token:
-        raise ToolError(
-            f"There is no saved token for {campus.url}. "
-            "The user must run: uv run setup_campus.py"
-        )
+    token = _token(campus)
     with closing(_connect(campus)) as connection, create_http(campus.url) as http:
         if not local_database.read_courses(connection, only_followed=True):
-            raise ToolError(
-                "No course is followed. The user must choose them with: "
-                "uv run -m campus.command_line courses --follow ID [ID ...]"
-            )
+            raise ToolError(NO_COURSES)
         client = MoodleClient(http, token)
         result = course_sync.synchronize(
             client, connection, campus.files, int(time.time())
@@ -181,7 +257,8 @@ def list_assignments(
         bool, Field(description="Hides the assignments already submitted")
     ] = True,
 ) -> str:
-    """Assignments by due date, with their id, and other campus dates."""
+    """The current date and time, the assignments by due date, with their id, and other
+    campus dates."""
     with closing(_connect(_campus())) as connection:
         courses = _choose_courses(connection, course)
         assignments = [
@@ -200,6 +277,8 @@ def list_assignments(
     events.sort(key=lambda e: e[0].date)
     return "\n".join(
         [
+            # Said here because the `date` command does not work in every terminal.
+            f"Now: {datetime.now():%A %Y-%m-%d %H:%M}",
             f"== Assignments{' not submitted' if only_pending else ''}: "
             f"{len(assignments)} ==",
             *(
@@ -259,6 +338,71 @@ def assignment_details(
             *([] if attachments else ["(None.)"]),
         ]
     )
+
+
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def list_grades(course: Course = "") -> str:
+    """Your grades by course, with the teacher's feedback. Uses the last sync."""
+    with closing(_connect(_campus())) as connection:
+        courses = _choose_courses(connection, course)
+        graded = [(c, local_database.read_grades(connection, c["id"])) for c in courses]
+    lines = []
+    for course_row, grades in graded:
+        lines.append(f"== {course_row['name']}: {len(grades)} graded ==")
+        for grade in sorted(grades, key=lambda g: g.graded):
+            lines.append(f"{format_date(grade.graded)} · {grade.detail} · {grade.title}")
+            if feedback := text_extraction.html_to_markdown(grade.feedback):
+                lines.append(f"  Feedback: {feedback}")
+    text = "\n".join(lines)
+    if len(text) > MAX_CHARACTERS:
+        text = text[:MAX_CHARACTERS] + "\n\n(Cut short: ask for one course.)"
+    return text
+
+
+@mcp.tool(annotations=READ_ONLY, structured_output=False)
+def attendance_status(course: Course = "") -> str:
+    """Attendance % and hours of absence left, from the data the user typed in."""
+    with closing(_connect(_campus())) as connection:
+        courses = _choose_courses(connection, course)
+        saved = [(c, local_database.read_attendance(connection, c["id"])) for c in courses]
+    lines = []
+    for course_row, data in saved:
+        if data is None:
+            lines.append(f"{course_row['name']}: no data (ask the user, then set_attendance)")
+            continue
+        result = attendance.calculate(
+            data["total_hours"], data["required_percent"], data["missed_hours"]
+        )
+        lines.append(
+            f"{course_row['name']}: {data['missed_hours']:g} of {data['total_hours']:g} h "
+            f"missed, {data['required_percent']:g} % required · "
+            f"{attendance.describe(result)}"
+        )
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=WRITES_LOCALLY, structured_output=False)
+def set_attendance(
+    course: Annotated[str, Field(description="Part of the name of one course")],
+    total_hours: Annotated[float, Field(description="Total hours of the module")],
+    required_percent: Annotated[float, Field(description="Attendance required, in %")],
+    missed_hours: Annotated[float, Field(description="Hours the user has missed")],
+) -> str:
+    """Saves the attendance data the user gives for one course. Only on this computer."""
+    try:
+        attendance.check(total_hours, required_percent, missed_hours)
+    except ValueError as error:
+        raise ToolError(str(error)) from None
+    with closing(_connect(_campus())) as connection:
+        courses = _choose_courses(connection, course)
+        if len(courses) > 1:
+            names = "; ".join(c["name"] for c in courses)
+            raise ToolError(f"«{course}» matches several courses: {names}.")
+        local_database.save_attendance(
+            connection, courses[0]["id"], total_hours, required_percent, missed_hours
+        )
+    result = attendance.calculate(total_hours, required_percent, missed_hours)
+    return f"Saved for {courses[0]['name']}: {attendance.describe(result)}"
 
 
 def _describe_attachment(campus: Campus, filename: str, path: str | None) -> str:
@@ -321,11 +465,17 @@ def search_materials(
 
     campus = _campus()
     with closing(_connect(campus)) as connection:
-        names = [c["name"] for c in _choose_courses(connection, course)]
+        courses = _choose_courses(connection, course)
+        paths = local_database.local_paths(connection)
+        materials = [
+            m for c in courses for m in local_database.read_materials(connection, c["id"])
+        ]
     # The folder may carry a shortened name, so it is computed as in course_sync.
     folders = {
-        course_sync.clean_name(name, course_sync.FOLDER_NAME_LENGTH) for name in names
+        course_sync.clean_name(c["name"], course_sync.FOLDER_NAME_LENGTH) for c in courses
     }
+    # If the course was renamed, what was already downloaded is still in the old folder.
+    folders |= {Path(paths[m.id]).parts[0] for m in materials if m.id in paths}
 
     found: list[tuple[bool, int, str]] = []
     for path in sorted(campus.text.rglob("*.md")):
