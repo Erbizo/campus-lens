@@ -49,6 +49,19 @@ def test_no_skill_runs_a_terminal_command() -> None:
         assert "!`" not in text and "Bash(" not in text, name
 
 
+def test_installing_an_update_always_asks_for_permission() -> None:
+    settings = json.loads((CLAUDE / "settings.json").read_text(encoding="utf-8"))
+    assert "mcp__campus__install_update" in settings["permissions"]["ask"]
+
+
+def test_the_update_notice_needs_no_shell() -> None:
+    """On Windows without Git, hooks written for bash run in PowerShell and fail."""
+    settings = json.loads((CLAUDE / "settings.json").read_text(encoding="utf-8"))
+    (group,) = settings["hooks"]["SessionStart"]
+    (hook,) = group["hooks"]
+    assert hook["command"] == "uv" and hook["args"][-2:] == ["-m", "campus.updates"]
+
+
 def test_browser_and_desktop_stay_blocked() -> None:
     settings = json.loads((CLAUDE / "settings.json").read_text(encoding="utf-8"))
     assert {

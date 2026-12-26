@@ -11,6 +11,7 @@ username and password or, if the campus uses SSO, with your own browser.
 3. Answer questions about the course materials, citing file and page.
 4. Skills: `/courses`, `/sync`, `/whats-new`, `/assignments`, `/due-soon`, `/grades`, `/attendance`.
 5. Calculate attendance and the hours of absence left, from the hours the user types in.
+6. Offer new versions of campus-lens and install them only with the user's permission.
 
 ## Architecture
 
@@ -24,10 +25,10 @@ username and password or, if the campus uses SSO, with your own browser.
   `moodle_client.py` (REST client), `authentication.py` (token and keyring), `models.py` (data and
   comparison), `course_sync.py`, `text_extraction.py` (to Markdown), `local_database.py` (SQLite),
   `attendance.py` (attendance calculation), `campus_report.py` (anonymous counts: never add names,
-  addresses or grades to it), `command_line.py`.
+  addresses or grades to it), `updates.py` (new versions, from GitHub releases), `command_line.py`.
 - `mcp_server/campus_server.py`: MCP server `campus` with the official `mcp` 2.x SDK (`FastMCP` is now
   called `MCPServer`). Tools: list_courses, follow_courses, sync_campus, list_changes, list_assignments, assignment_details,
-  search_materials, read_material, list_grades, attendance_status, set_attendance. No `print` (stdout is the protocol) and errors as `ToolError`.
+  search_materials, read_material, list_grades, attendance_status, set_attendance, check_update, install_update, skip_update. No `print` (stdout is the protocol) and errors as `ToolError`.
   Every tool reads the active campus on each call. `read_material` only reads `.md` files of the
   active campus' `text/` folder.
 - `sync_campus` and `list_changes(mark_seen=True)`, only if the user asks for it. `list_courses` also
@@ -36,6 +37,17 @@ username and password or, if the campus uses SSO, with your own browser.
   `grades`, `attendance`. Only the user can start `/sync`.
   No terminal commands inside them: on Windows without Git they run in PowerShell. Users may add
   their own skills; the tests only check the project's.
+- `mcp_server/live_server.py`: what Claude Code talks to. Before and after each call it compares the version
+  on disk; if an update changed it, it loads `campus_server` again, so open chats use the new one. If
+  the libraries changed or the code fails to load, the chat keeps the old version and says so.
+- When a tool says that campus-lens has been updated in this chat, read this file again.
+- `SessionStart` hook in `.claude/settings.json`: runs `campus.updates` when a chat opens or is resumed. At
+  most once a day it asks GitHub for the latest release and, if it is newer, tells Claude to ask the
+  user. `last_update_check`: its date is the last check; its content, the version the user skipped. It has `args` so that no shell is involved: on Windows without Git, hooks run in
+  PowerShell. `install_update` is in `ask`, so Claude Code always asks for permission: do not remove it.
+- Updating a copy with `.git` only moves forward (`merge --ff-only`); one from a ZIP replaces the files that
+  changed, after saving them in `previous_versions/<version>.zip`. It never deletes: a file that a
+  version removes stays in the copies that came from a ZIP.
 - Browser and desktop control are in `deny` in `.claude/settings.json`, so that nothing is submitted
   that way. Do not remove or work around them.
 - Access through the mobile API: token of the `moodle_mobile_app` service and calls to
@@ -82,7 +94,8 @@ username and password or, if the campus uses SSO, with your own browser.
   does not record absences. Never invent those numbers.
 - The token only goes to the configured campus: redirects are not followed and downloads go through
   `MoodleClient.download`, which checks the URL against `files_url`.
-- What is downloaded is never run or unzipped to disk. ZIP files are only read in memory and with
+- Updates come only from the releases of `REPOSITORY`, with an HTTP client that never has the token.
+- What is downloaded from the campus is never run or unzipped to disk. ZIP files are only read in memory and with
   limits, from `text_extraction.py`.
 - Moderate request rate: one request at a time, 5 per second at most (`PAUSE`), and stop at once if
   the campus answers 429. User-Agent
@@ -95,6 +108,14 @@ username and password or, if the campus uses SSO, with your own browser.
   `tests/conftest.py` enforces it).
 - Explain important decisions: the user wants to learn.
 - Code, comments and messages in English. People's documentation in English and Spanish.
+
+## Publishing a version
+
+Only when the user asks. Users get releases, not commits: what is on `main` is offered to nobody.
+
+1. Raise `version` in `pyproject.toml` (three numbers), run `uv lock` and commit both files.
+2. Push, then `gh release create v0.2.0 --notes "…"`. The tag is `v` + that same version: if they differ,
+   the update is refused. The notes are what users read before accepting: short and plain.
 
 ## Commands
 
@@ -111,6 +132,7 @@ uv run -m campus.command_line attendance [--course ID --hours H --required % --m
 uv run -m campus.command_line functions                 # functions this campus allows
 uv run -m campus.command_line report                    # anonymous counts of what it uses
 uv run -m campus.command_line extract [--all]             # sync already does it
+uv run -m campus.command_line update                      # new version, asks before installing
 ```
 
 Use `uv run` here. Without uv, `py -m pip install -e .` makes every command work as `py …`

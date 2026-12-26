@@ -71,10 +71,19 @@ async def call(tool: str, **arguments: Any) -> tuple[bool, str]:
     return bool(result.is_error), "\n".join(c.text for c in result.content)
 
 
+async def test_the_program_is_not_changed_during_a_sync() -> None:
+    with campus_server._syncing:
+        is_error, text = await call("install_update")
+    assert is_error and "A synchronisation is running" in text
+
+
 async def test_only_the_agreed_tools_exist() -> None:
     async with Client(campus_server.mcp) as client:
         tools = (await client.list_tools()).tools
     assert {t.name for t in tools} == {
+        "check_update",
+        "install_update",
+        "skip_update",
         "sync_campus",
         "list_changes",
         "list_assignments",

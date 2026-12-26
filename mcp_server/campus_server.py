@@ -1,6 +1,7 @@
 """MCP server `campus`: offers the `campus` library to Claude Code.
 
-Started with `uv run -m mcp_server.campus_server`, it talks over stdin/stdout. stdout
+Started with `uv run -m mcp_server.campus_server`, it talks over stdin/stdout, through
+`live_server`, which loads this file again after an update. stdout
 is the protocol channel, so `print` is not used here. Tools return text; errors
 Claude must read are raised as `ToolError`, because Claude does not see the message
 of any other exception.
@@ -31,6 +32,7 @@ from campus import (
     course_sync,
     local_database,
     text_extraction,
+    updates,
 )
 from campus.campus_config import Campus, NoActiveCampus, display_path
 from campus.models import format_date
@@ -52,6 +54,7 @@ The user's Moodle campus, already synchronised on this computer.
 - Paths are relative to the project folder.
 - sync_campus and list_courses make requests to the campus with the user's account:
   sync_campus only if the user asks for it, list_courses only to choose courses.
+- install_update changes this program: only after the user says yes to that version.
 """
 
 mcp = MCPServer("campus", instructions=INSTRUCTIONS, log_level="WARNING")
@@ -63,6 +66,11 @@ WRITES_LOCALLY = ToolAnnotations(
 )
 USES_THE_CAMPUS = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, open_world_hint=True
+)
+
+CHECKS_GITHUB = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+CHANGES_THE_PROGRAM = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, open_world_hint=True
 )
 
 # Tools run in threads and may overlap. Besides, pypdfium2 does not support threads.
@@ -566,5 +574,66 @@ def _safe_path(campus: Campus, path: str) -> Path:
     )
 
 
+# --- Updates of campus-lens ---
+
+
+@contextmanager
+def _explained_update_errors() -> Iterator[None]:
+    try:
+        yield
+    except updates.UpdateError as error:
+        raise ToolError(str(error)) from error
+    except httpx.HTTPError as error:
+        raise ToolError(f"Could not get the update from GitHub: {error}") from error
+    except OSError as error:  # e.g. the disk is full or a file is open
+        raise ToolError(
+            f"Could not save the update: {error}. Fix that and install it again."
+        ) from error
+
+
+@mcp.tool(annotations=CHECKS_GITHUB, structured_output=False)
+def check_update() -> str:
+    """Whether there is a newer version of campus-lens and what it brings. It only looks:
+    it installs nothing."""
+    with _explained_update_errors(), updates.create_http() as http:
+        release = updates.newer_release(http)
+        if release is None:
+            return f"campus-lens {updates.installed_version()} is the latest version."
+        return updates.describe(release)
+
+
+@mcp.tool(annotations=CHANGES_THE_PROGRAM, structured_output=False)
+def install_update() -> str:
+    """Downloads the latest version of campus-lens from GitHub and installs it over this
+    one. Only after telling the user which version it is and getting a yes."""
+    # The code is not changed in the middle of a synchronisation.
+    if not _syncing.acquire(blocking=False):
+        raise ToolError("A synchronisation is running. Wait for it to finish.")
+    try:
+        with _explained_update_errors(), updates.create_http() as http:
+            release = updates.newer_release(http)
+            if release is None:
+                return f"campus-lens {updates.installed_version()} is the latest version."
+            return updates.install(http, release)
+    finally:
+        _syncing.release()
+
+
+@mcp.tool(annotations=WRITES_LOCALLY, structured_output=False)
+def skip_update(
+    version: Annotated[str, Field(description="As the notice gives it: 0.2.0")],
+) -> str:
+    """Stops offering this version when a chat opens. The next one will be offered. Only
+    if the user asks for it."""
+    with _explained_update_errors():
+        updates.skip(version)
+    return (
+        f"campus-lens {version} will not be offered again. To install it anyway, the user "
+        "can ask for it in the chat."
+    )
+
+
 if __name__ == "__main__":
-    mcp.run()
+    from mcp_server.live_server import LiveServer
+
+    LiveServer().run()

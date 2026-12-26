@@ -18,6 +18,7 @@ Qué puedes pedirle, qué hace cada comando y cómo funciona por dentro. Para in
 | Saber cuántas horas más puedo faltar | `/attendance` |
 | Buscar algo en los apuntes | «¿Dónde explican la división celular en los apuntes?» |
 | Cambiar de campus | `uv run setup_campus.py` en una terminal |
+| Actualizar campus-lens | «¿Hay una versión nueva?» |
 
 Los comandos funcionan en cualquier chat de Claude Code abierto en la carpeta del proyecto. También
 puedes preguntar con tus palabras y en tu idioma: Claude usa las mismas herramientas.
@@ -28,7 +29,7 @@ MCP es la forma estándar de dar herramientas a Claude. El servidor `campus` es 
 que Claude Code arranca solo. Hay tres piezas:
 
 1. **Librería `campus/`**: habla con Moodle, guarda los datos en SQLite y pasa los materiales a texto.
-2. **Servidor MCP `mcp_server/campus_server.py`**: ofrece la librería a Claude en forma de once tools.
+2. **Servidor MCP `mcp_server/campus_server.py`**: ofrece la librería a Claude en forma de catorce tools.
 3. **Skills `.claude/skills/`**: instrucciones que dicen a Claude qué tools usar y en qué orden. Son
    los comandos con `/`.
 
@@ -101,6 +102,9 @@ Es lo que Claude usa por debajo. No hace falta que las escribas.
 | `list_grades` | Tus notas por curso, con los comentarios del profesor | No |
 | `attendance_status` | % de asistencia y horas que aún puedes faltar, por curso | No |
 | `set_attendance` | Guarda las horas que le das para un curso (solo en tu ordenador) | No |
+| `check_update` | Dice si hay una versión nueva de campus-lens y qué trae | Solo GitHub |
+| `install_update` | La instala. Claude Code te pide permiso siempre | Solo GitHub |
+| `skip_update` | Deja de ofrecerte esa versión, hasta la siguiente | No |
 
 **Cómo buscar bien:** la búsqueda es literal. Todas las palabras tienen que estar en la misma página.
 No distingue tildes ni mayúsculas, pero no entiende sinónimos. Si no sale nada, prueba con menos
@@ -119,6 +123,24 @@ descargan, y te dice cuántos son. Las fechas, las tareas y las notas se actuali
 casi nada. Libera espacio y escribe `/sync` otra vez: solo descarga lo que falta.
 
 Los archivos de más de 50 MB no se descargan nunca.
+
+## Versiones nuevas
+
+Al abrir un chat, nuevo o antiguo, y como mucho una vez al día, campus-lens pregunta a GitHub si hay una
+versión nueva. Si la hay, Claude te dice qué trae y te deja elegir:
+
+- **Instalarla ahora**: Claude Code pide permiso, la descarga y la instala. Puedes seguir en el mismo chat,
+  y los demás que tengas abiertos también pasan a usarla. Solo si necesita librerías nuevas te dirá que
+  abras un chat nuevo.
+- **Ahora no**: no cambia nada. Te lo vuelve a preguntar otro día.
+- **No preguntar hasta la siguiente versión**: no te vuelve a ofrecer esa. Si cambias de idea, pide a Claude
+  que actualice campus-lens.
+
+Se conservan tus cursos, lo descargado, tu configuración y tus skills. Si habías modificado los archivos
+del propio proyecto, depende de cómo lo instalaste:
+
+- **Con `git clone`**: si tus cambios chocan con la versión nueva, no instala nada y te lo dice.
+- **Desde un ZIP**: se sustituyen, y los anteriores quedan en `previous_versions/<versión>.zip`.
 
 ## Varios campus
 
@@ -148,6 +170,7 @@ Hacen lo mismo sin Claude. Desde la carpeta del proyecto:
 | `uv run -m campus.command_line functions` | Ver qué funciones de Moodle admite tu campus |
 | `uv run -m campus.command_line report` | Ver qué usa tu campus, solo en recuentos: ni nombres ni notas. Sirve para proponer mejoras |
 | `uv run -m campus.command_line extract --all` | Rehacer todos los textos |
+| `uv run -m campus.command_line update` | Buscar una versión nueva e instalarla si aceptas |
 | `uv run pytest` | Pasar los tests |
 
 ## Dónde está cada cosa
@@ -158,6 +181,7 @@ Hacen lo mismo sin Claude. Desde la carpeta del proyecto:
 | `campuses/<campus>/files/` | Archivos originales del campus, por curso, en `Assignments` y `Materials` | No |
 | `campuses/<campus>/text/` | Los mismos en Markdown, para buscar y leer | No |
 | `campuses/<campus>/state.db` | Base de datos con cursos, tareas, fechas, notas, asistencia y cambios | No |
+| `previous_versions/` | Archivos que sustituyó una actualización, si lo instalaste desde un ZIP | No |
 | `campus/`, `mcp_server/`, `.claude/skills/`, `tests/` | El código | Sí |
 
 Pasa a texto: PDF, DOCX, PPTX, ODT, TXT, MD, HTML, archivos de código y ZIP. Si un documento casi no
@@ -171,6 +195,7 @@ tiene texto, el `.md` dice `OPEN THE ORIGINAL`.
 - El navegador y el control del escritorio están bloqueados para Claude en este proyecto.
 - Hace una petición cada vez, 5 por segundo como máximo, y se identifica como
   `campus-lens/0.1 personal use`.
+- Al buscar una versión nueva no envía a GitHub nada tuyo ni de tu campus.
 
 ## Limitaciones
 
@@ -202,6 +227,10 @@ tiene texto, el `.md` dice `OPEN THE ORIGINAL`.
 | «A synchronisation is already running» | Espera a que termine |
 | «The campus asks to go slower» | Espera lo que te diga y escribe `/sync` otra vez: sigue por donde iba |
 | «Could not connect» | Mira tu conexión y si el campus abre en el navegador |
+| «Git could not update this copy» | Has modificado los archivos del propio proyecto. Pide a Claude que te ayude a conservar tus cambios, o instálalo otra vez en otra carpeta |
+| «Could not save the update» | Libera espacio o cierra el archivo que indica, e instálala otra vez |
+| «This chat keeps the previous version of campus-lens» | Abre un chat nuevo para usar la nueva |
+| No aparece el servidor `campus` después de actualizar | Cierra todos los chats de Claude Code, ejecuta `uv sync` en la carpeta del proyecto y abre uno nuevo |
 | No aparecen los comandos `/` | Abre el chat en la carpeta del proyecto |
 | No aparece el servidor `campus` | Abre un chat nuevo en la carpeta del proyecto y acepta el servidor si lo pregunta |
 | Falta un curso | `/courses` para seguirlo y después `/sync` |

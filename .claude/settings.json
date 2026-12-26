@@ -1,9 +1,37 @@
 {
   "permissions": {
+    "allow": [
+      "mcp__campus__skip_update"
+    ],
+    "ask": [
+      "mcp__campus__install_update"
+    ],
     "deny": [
       "mcp__Claude_Browser__*",
       "mcp__claude-in-chrome__*",
       "mcp__computer-use__*"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv",
+            "args": [
+              "run",
+              "--frozen",
+              "--directory",
+              "${CLAUDE_PROJECT_DIR}",
+              "-m",
+              "campus.updates"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

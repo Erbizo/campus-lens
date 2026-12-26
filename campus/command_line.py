@@ -22,6 +22,7 @@ from campus import (
     course_sync,
     local_database,
     text_extraction,
+    updates,
 )
 from campus.campus_config import Campus, NoActiveCampus
 from campus.models import format_date
@@ -170,6 +171,31 @@ def command_attendance(connection: sqlite3.Connection, args: argparse.Namespace)
     return 0
 
 
+def command_update() -> int:
+    try:
+        with updates.create_http() as http:
+            release = updates.newer_release(http)
+            if release is None:
+                print(f"campus-lens {updates.installed_version()} is the latest version.")
+                return 0
+            print(updates.describe(release))
+            if input("\nInstall it now? [y/N]: ").strip().lower() not in ("y", "yes"):
+                print("Nothing was changed.")
+                return 0
+            print(updates.install(http, release))
+            print("If you installed it with pip, run again: py -m pip install -e .")
+            return 0
+    except updates.UpdateError as error:
+        print(error)
+    except httpx.HTTPError as error:
+        print(f"Could not get the update from GitHub: {error}")
+    except OSError as error:  # e.g. the disk is full or a file is open
+        print(f"Could not save the update: {error}. Fix that and run it again.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled. You can run the command again safely.")
+    return 1
+
+
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="campus.command_line")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -197,11 +223,14 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     attend.add_argument("--missed", type=float, help="hours you have missed")
     extract = commands.add_parser("extract", help="turn course materials into Markdown")
     extract.add_argument("--all", action="store_true", help="redo every .md file")
+    commands.add_parser("update", help="look for a new version and install it if you agree")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
+    if args.command == "update":  # needs no campus
+        return command_update()
     try:
         campus = campus_config.active_campus()
     except NoActiveCampus as error:

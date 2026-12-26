@@ -5,6 +5,11 @@ state.db*
 # Local configuration: which campuses you use
 config.toml
 
+# Left by the updates
+previous_versions/
+update-*/
+last_update_check
+
 # Secrets (the token lives in the keyring; this is a safety net)
 .env*
 *.token

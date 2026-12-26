@@ -34,7 +34,7 @@ You need Python 3.12 or newer and, to use it with Claude, [Claude Code](https://
 and [uv](https://docs.astral.sh/uv/) (Claude Code starts the MCP server with uv).
 
 ```bash
-git clone https://github.com/Erbizo/campus-lens.git
+git clone https://github.com/Erbizo/campus-lens.git   # without Git: Code → Download ZIP on GitHub
 cd campus-lens
 uv sync                  # install the dependencies (uv's sync, not the campus one)
 uv run setup_campus.py   # choose your campus and log in
@@ -72,6 +72,13 @@ uv run -m campus.command_line courses --follow 12 15   # follow those (replaces 
 uv run -m campus.command_line sync                     # download and extract
 ```
 
+## Updates
+
+When there is a new version, Claude tells you when you open a chat and asks whether to install it, leave
+it for another day or skip it. You can go on in the same chat, and your courses, settings and own skills
+are kept. Without Claude: `uv run -m campus.command_line update`. See
+[New versions](USER_GUIDE.md#new-versions).
+
 ## Use from Claude Code
 
 Open Claude Code in the project folder. It starts the `campus` MCP server by itself (accept it the
@@ -90,10 +97,11 @@ first time it asks). You can use the skills or just ask in your own words, in an
 You can also add your own, for example to make notes: see
 [Add your own commands](USER_GUIDE.md#add-your-own-commands).
 
-The MCP server offers eleven tools: `list_courses`, `follow_courses`, `sync_campus`, `list_changes`,
+The MCP server offers fourteen tools: `list_courses`, `follow_courses`, `sync_campus`, `list_changes`,
 `list_assignments`, `assignment_details`, `search_materials`, `read_material`, `list_grades`,
-`attendance_status` and `set_attendance`. Only `sync_campus` and `list_courses` use the network; the
-rest work with what is already on your computer.
+`attendance_status`, `set_attendance`, `check_update`, `install_update` and `skip_update`. Only
+`sync_campus` and `list_courses` connect to the campus, and `check_update` and `install_update` to
+GitHub; the rest work with what is already on your computer.
 
 Example questions: *"Where do my notes explain photosynthesis?"*, *"What does the lab report ask for
 and when is it due?"*
@@ -114,6 +122,7 @@ Everything works without Claude too:
 | `uv run -m campus.command_line functions` | Moodle functions your campus allows (useful to plan new features) |
 | `uv run -m campus.command_line report` | Anonymous summary of what your campus uses (only counts), to share if you want |
 | `uv run -m campus.command_line extract [--all]` | Redo the Markdown (sync already does it) |
+| `uv run -m campus.command_line update` | Look for a new version of campus-lens and install it if you agree |
 
 ## Architecture
 
@@ -131,6 +140,7 @@ Everything works without Claude too:
  │ course_sync     courses, materials, assignments, dates, grades → changes    │
  │ text_extraction PDF, DOCX, PPTX, ODT, HTML, ZIP → Markdown with pages       │
  │ local_database  SQLite                                                      │
+ │ updates         new versions of campus-lens, from GitHub                    │
  └─────────────────────────────────────────────────────────────────────────────┘
         │ HTTPS (only sync, courses, functions and setup)
         ▼
@@ -174,6 +184,9 @@ without restarting.
   of files and size, and encrypted entries are skipped. Office files are size-checked before opening.
 - **Campus content is data, not instructions.** The MCP server and the skills say so to Claude, and
   `read_material` can only read `.md` files inside the active campus' `text/` folder.
+- **Updates only with your permission.** When you open a chat, at most once a day, it asks GitHub for the
+  latest version. That request carries nothing about you, your campus or your token. Nothing is
+  downloaded until you say yes, and Claude Code asks for permission every time.
 - **No browser and no desktop control.** `.claude/settings.json` denies them to Claude in this project,
   so nothing can be submitted that way either.
 

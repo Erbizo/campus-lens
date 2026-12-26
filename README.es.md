@@ -35,7 +35,7 @@ Necesitas Python 3.12 o posterior y, para usarlo con Claude,
 arranca el servidor MCP con uv).
 
 ```bash
-git clone https://github.com/Erbizo/campus-lens.git
+git clone https://github.com/Erbizo/campus-lens.git   # sin Git: Code → Download ZIP en GitHub
 cd campus-lens
 uv sync                  # instala las dependencias (el sync de uv, no el del campus)
 uv run setup_campus.py   # elige tu campus e inicia sesión
@@ -73,6 +73,12 @@ uv run -m campus.command_line courses --follow 12 15   # sigue esos (sustituye l
 uv run -m campus.command_line sync                     # descarga y extrae
 ```
 
+## Actualizaciones
+
+Cuando hay una versión nueva, Claude te lo dice al abrir un chat y te pregunta si la instala, la deja
+para otro día o se la salta. Puedes seguir en el mismo chat, y se conservan tus cursos, tu configuración
+y tus skills. Sin Claude: `uv run -m campus.command_line update`. Mira [Versiones nuevas](USER_GUIDE.es.md#versiones-nuevas).
+
 ## Uso desde Claude Code
 
 Abre Claude Code en la carpeta del proyecto. Arranca solo el servidor MCP `campus` (acéptalo la
@@ -92,10 +98,11 @@ idioma:
 También puedes añadir las tuyas, por ejemplo para hacer apuntes: mira
 [Añade tus propios comandos](USER_GUIDE.es.md#añade-tus-propios-comandos).
 
-El servidor MCP ofrece once tools: `list_courses`, `follow_courses`, `sync_campus`, `list_changes`,
+El servidor MCP ofrece catorce tools: `list_courses`, `follow_courses`, `sync_campus`, `list_changes`,
 `list_assignments`, `assignment_details`, `search_materials`, `read_material`, `list_grades`,
-`attendance_status` y `set_attendance`. Solo `sync_campus` y `list_courses` usan la red; las demás
-trabajan con lo que ya está en tu ordenador.
+`attendance_status`, `set_attendance`, `check_update`, `install_update` y `skip_update`. Solo
+`sync_campus` y `list_courses` se conectan al campus, y `check_update` e `install_update` a GitHub; las
+demás trabajan con lo que ya está en tu ordenador.
 
 Ejemplos: *«¿Dónde explican la fotosíntesis en mis apuntes?»*, *«¿Qué pide el informe de
 laboratorio y para cuándo es?»*
@@ -116,6 +123,7 @@ Todo funciona también sin Claude:
 | `uv run -m campus.command_line functions` | Funciones de Moodle que admite tu campus (sirve para planear funciones nuevas) |
 | `uv run -m campus.command_line report` | Resumen anónimo de lo que usa tu campus (solo recuentos), por si quieres compartirlo |
 | `uv run -m campus.command_line extract [--all]` | Rehacer el Markdown (sync ya lo hace) |
+| `uv run -m campus.command_line update` | Buscar una versión nueva de campus-lens e instalarla si aceptas |
 
 ## Arquitectura
 
@@ -133,6 +141,7 @@ Todo funciona también sin Claude:
  │ course_sync     cursos, materiales, tareas, fechas, notas → cambios         │
  │ text_extraction PDF, DOCX, PPTX, ODT, HTML, ZIP → Markdown con páginas      │
  │ local_database  SQLite                                                      │
+ │ updates         versiones nuevas de campus-lens, desde GitHub               │
  └─────────────────────────────────────────────────────────────────────────────┘
         │ HTTPS (solo sync, courses, functions y setup)
         ▼
@@ -177,6 +186,9 @@ mezclarlos. `setup_campus.py` cambia el activo, y el servidor MCP lo nota sin re
   antes de abrirlos.
 - **El contenido del campus son datos, no instrucciones.** El servidor MCP y las skills se lo dicen a
   Claude, y `read_material` solo puede leer `.md` dentro de la carpeta `text/` del campus activo.
+- **Solo se actualiza con tu permiso.** Al abrir un chat, como mucho una vez al día, pregunta a GitHub
+  cuál es la última versión. Esa petición no lleva nada tuyo, ni de tu campus, ni tu token. No descarga
+  nada hasta que dices que sí, y Claude Code pide permiso cada vez.
 - **Ni navegador ni control del escritorio.** `.claude/settings.json` se los prohíbe a Claude en este
   proyecto, así que tampoco por esa vía se puede entregar nada.
 
